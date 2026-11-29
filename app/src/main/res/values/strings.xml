@@ -1,0 +1,70 @@
+<resources>
+    <string name="app_name">ShalatGuard</string>
+    <string name="accessibility_service_label">ShalatGuard Pemblokir Aplikasi</string>
+    <string name="accessibility_service_summary">Memblokir aplikasi non-whitelist otomatis saat waktu shalat</string>
+    <string name="accessibility_service_description">Digunakan oleh ShalatGuard untuk mendeteksi aplikasi yang sedang dibuka secara real-time agar aplikasi di luar daftar Whitelist otomatis diblokir mulai 1 menit sebelum waktu shalat hingga durasi blokir berakhir.</string>
+
+    <!-- Navigasi -->
+    <string name="nav_home">Beranda</string>
+    <string name="nav_settings">Pengaturan</string>
+
+    <!-- Beranda -->
+    <string name="home_location_unset">Lokasi belum diatur</string>
+    <string name="home_location_hint">Ketuk Perbarui GPS untuk jadwal offline</string>
+    <string name="action_update_gps">Perbarui GPS</string>
+    <string name="action_detect_location">Deteksi Lokasi GPS</string>
+    <string name="action_activate">Aktifkan</string>
+    <string name="action_test_block_overlay">Tes Layar Blokir</string>
+    <string name="status_active">Aktif</string>
+
+    <!-- Kartu Izin -->
+    <string name="permissions_all_active">Perlindungan aktif • Semua izin sistem telah terpenuhi</string>
+    <string name="permissions_card_title">Izin Sistem Diperlukan</string>
+    <string name="permissions_card_subtitle">%1$d izin belum aktif agar pemblokiran otomatis berjalan andal</string>
+    <string name="perm_accessibility_title">Accessibility Service</string>
+    <string name="perm_accessibility_desc">Mendeteksi aplikasi yang dibuka real-time</string>
+    <string name="perm_overlay_title">Display Over Other Apps</string>
+    <string name="perm_overlay_desc">Menampilkan layar blokir di atas aplikasi lain</string>
+    <string name="perm_exact_alarm_title">Exact Alarm</string>
+    <string name="perm_exact_alarm_desc">Memicu blokir tepat 1 menit sebelum azan</string>
+    <string name="perm_location_title">Lokasi GPS</string>
+    <string name="perm_location_desc">Menghitung jadwal shalat lokal secara offline</string>
+    <string name="perm_notification_title">Notifikasi</string>
+    <string name="perm_notification_desc">Menampilkan status layanan pemblokiran</string>
+
+    <!-- Jadwal Shalat -->
+    <string name="home_schedule_title">Jadwal Shalat Hari Ini</string>
+    <string name="home_schedule_method">Kemenag RI • Syafi\'i</string>
+    <string name="home_schedule_empty">Belum ada koordinat tersimpan. Perbarui lokasi GPS terlebih dahulu untuk menampilkan 5 waktu shalat.</string>
+    <string name="badge_blocking_now">Aktif</string>
+    <string name="badge_next">Berikutnya</string>
+
+    <!-- Pengaturan -->
+    <string name="settings_screen_title">Pengaturan</string>
+    <string name="settings_duration_title">Durasi Blokir (Menit)</string>
+    <string name="settings_duration_subtitle">Lama pemblokiran setelah masuk waktu shalat</string>
+    <string name="settings_quick_preset">Semua:</string>
+    <string name="settings_ihtiyat_title">Koreksi Jadwal / Ihtiyat</string>
+    <string name="settings_ihtiyat_subtitle">Penyesuaian menit (-15 hingga +60) per waktu shalat</string>
+    <string name="action_reset_default">Reset Default</string>
+    <string name="settings_whitelist_title">Daftar Whitelist</string>
+    <string name="settings_whitelist_empty_summary">Belum ada aplikasi diizinkan • Semua aplikasi non-sistem diblokir</string>
+    <string name="settings_whitelist_count_summary">%1$d aplikasi tetap diizinkan saat waktu shalat</string>
+
+    <!-- Modal Whitelist -->
+    <string name="whitelist_modal_title">Daftar Whitelist</string>
+    <string name="whitelist_selected_count">%1$d aplikasi diizinkan saat waktu shalat</string>
+    <string name="whitelist_search_placeholder">Cari nama aplikasi atau package...</string>
+    <string name="whitelist_loading_apps">Memuat daftar aplikasi terinstal...</string>
+    <string name="whitelist_no_results">Tidak ada aplikasi yang cocok dengan pencarian.</string>
+    <string name="whitelist_section_allowed">Diizinkan (%1$d)</string>
+    <string name="whitelist_section_others">Aplikasi Lainnya (%1$d)</string>
+
+    <!-- Content Descriptions -->
+    <string name="cd_location_icon">Ikon lokasi</string>
+    <string name="cd_back">Kembali</string>
+    <string name="cd_clear_search">Hapus pencarian</string>
+    <string name="cd_open_whitelist">Buka daftar Whitelist</string>
+    <string name="cd_decrease">Kurangi %1$s</string>
+    <string name="cd_increase">Tambah %1$s</string>
+</resources>

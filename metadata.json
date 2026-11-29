@@ -1,0 +1,8 @@
+{
+  "name": "ShalatGuard",
+  "description": "Aplikasi Android pribadi untuk memblokir aplikasi secara otomatis 1 menit sebelum waktu shalat dengan mode Whitelist dan perhitungan jadwal shalat offline standar Kemenag RI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

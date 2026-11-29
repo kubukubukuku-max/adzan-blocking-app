@@ -1,0 +1,78 @@
+name: Build ShalatGuard APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: wrapper
+
+      - name: Ensure debug keystore exists for fallback signing
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Configure signing and build APK
+        env:
+          KEYSTORE_FILE: ${{ secrets.KEYSTORE_FILE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_FILE" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Release signing secrets detected. Building signed release APK..."
+            echo "$KEYSTORE_FILE" | base64 --decode > release-keystore.jks
+            gradle :app:assembleRelease \
+              -Pandroid.injected.signing.store.file="${GITHUB_WORKSPACE}/release-keystore.jks" \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
+              --stacktrace
+            echo "APK_PATH=app/build/outputs/apk/release/*.apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=ShalatGuard-v1.0.0-release-apk" >> "$GITHUB_ENV"
+          else
+            echo "Release signing secrets not fully configured. Falling back to debug APK..."
+            gradle :app:assembleDebug --stacktrace
+            echo "APK_PATH=app/build/outputs/apk/debug/*.apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=ShalatGuard-v1.0.0-debug-apk" >> "$GITHUB_ENV"
+          fi
+
+      - name: Clean up decoded keystore
+        if: always()
+        run: rm -f release-keystore.jks
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 30
