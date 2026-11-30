@@ -47,6 +47,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          rm -f app/src/main/java/com/example/ui/screens/WhitelistPickerModal.kt
           if [ -n "$KEYSTORE_FILE" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "Release signing secrets detected. Building signed release APK..."
             echo "$KEYSTORE_FILE" | base64 --decode > release-keystore.jks
