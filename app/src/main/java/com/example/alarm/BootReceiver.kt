@@ -28,7 +28,7 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 val scheduler = PrayerAlarmScheduler(appContext)
                 scheduler.scheduleForSavedSettings()
-                PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+                PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
             } finally {
                 pendingResult.finish()
             }

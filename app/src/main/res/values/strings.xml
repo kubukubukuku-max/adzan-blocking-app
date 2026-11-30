@@ -1,8 +1,7 @@
 <resources>
     <string name="app_name">ShalatGuard</string>
-    <string name="accessibility_service_label">ShalatGuard Kunci Layar Total</string>
-    <string name="accessibility_service_summary">Mengunci seluruh layar otomatis saat waktu shalat aktif</string>
-    <string name="accessibility_service_description">Digunakan oleh ShalatGuard untuk mengaktifkan Mode Kunci Total di seluruh layar mulai 1 menit sebelum waktu shalat yang dipilih hingga durasi blokir berakhir.</string>
+    <string name="notification_channel_lock_name">Kunci Layar Waktu Shalat</string>
+    <string name="notification_channel_lock_desc">Menampilkan notifikasi layanan aktif selama layar terkunci pada waktu shalat</string>
 
     <!-- Navigasi -->
     <string name="nav_home">Beranda</string>
@@ -18,21 +17,15 @@
     <string name="status_active">Aktif</string>
 
     <!-- Kartu Izin -->
-    <string name="permissions_all_active">Perlindungan aktif • Semua izin sistem telah terpenuhi</string>
+    <string name="permissions_all_active">Siap Memblokir • Overlay, Exact Alarm, dan Notifikasi aktif</string>
     <string name="permissions_card_title">Izin Sistem Diperlukan</string>
-    <string name="permissions_card_subtitle">%1$d izin belum aktif agar Mode Kunci Total berjalan andal</string>
-    <string name="perm_accessibility_title">Accessibility Service</string>
-    <string name="perm_accessibility_desc">Menjaga kunci layar total tetap aktif selama waktu shalat</string>
+    <string name="permissions_card_subtitle">%1$d izin belum aktif agar Mode Kunci Total siap berjalan</string>
     <string name="perm_overlay_title">Display Over Other Apps</string>
     <string name="perm_overlay_desc">Menampilkan layar kunci penuh di atas seluruh aplikasi &amp; Home Screen</string>
     <string name="perm_exact_alarm_title">Exact Alarm</string>
     <string name="perm_exact_alarm_desc">Memicu kunci layar tepat 1 menit sebelum azan</string>
-    <string name="perm_location_title">Lokasi GPS</string>
-    <string name="perm_location_desc">Menghitung jadwal shalat lokal secara offline</string>
-    <string name="perm_phone_state_title">Status Panggilan Telepon</string>
-    <string name="perm_phone_state_desc">Membuka kunci otomatis saat ada telepon masuk lalu mengunci kembali</string>
     <string name="perm_notification_title">Notifikasi</string>
-    <string name="perm_notification_desc">Menampilkan status layanan kunci layar</string>
+    <string name="perm_notification_desc">Menampilkan notifikasi layanan kunci layar aktif</string>
 
     <!-- Jadwal Shalat -->
     <string name="home_schedule_title">Jadwal Shalat Hari Ini</string>
@@ -53,8 +46,14 @@
     <string name="settings_ihtiyat_title">Koreksi Jadwal / Ihtiyat</string>
     <string name="settings_ihtiyat_subtitle">Penyesuaian menit (-15 hingga +60) per waktu shalat</string>
     <string name="action_reset_default">Reset Default</string>
-    <string name="settings_total_lock_title">Mode Kunci Total</string>
-    <string name="settings_total_lock_desc">Seluruh tampilan perangkat (termasuk Home Screen) otomatis terkunci saat waktu shalat aktif. Layar hanya terbuka ketika durasi selesai, Akses Darurat diselesaikan, atau saat ada panggilan telepon masuk.</string>
+    <string name="settings_total_lock_title">Mode Kunci Total (Tanpa Aksesibilitas)</string>
+    <string name="settings_total_lock_desc">Berjalan dengan Alarm + Overlay penuh tanpa Layanan Aksesibilitas sehingga aman untuk aplikasi m-banking. Layar hanya terbuka ketika durasi selesai, Akses Darurat diselesaikan, atau saat ada panggilan telepon masuk.</string>
+    <string name="action_enable_phone_call_detection">Aktifkan Izin Deteksi Telepon (Opsional)</string>
+    <string name="settings_about_update_title">Tentang &amp; Pembaruan</string>
+    <string name="settings_about_update_subtitle">Periksa rilis terbaru ShalatGuard langsung dari GitHub</string>
+    <string name="settings_version_format">Versi %1$s</string>
+    <string name="action_check_update">Cek Pembaruan</string>
+    <string name="action_checking_update">Memeriksa...</string>
 
     <!-- Pembaruan Otomatis (Auto-Update In-App) -->
     <string name="update_dialog_title_available">Pembaruan Tersedia</string>

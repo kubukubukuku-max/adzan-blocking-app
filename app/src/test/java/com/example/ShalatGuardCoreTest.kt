@@ -11,7 +11,8 @@ import com.example.data.repository.PrayerIhtiyatConfig
 import com.example.data.repository.PrayerName
 import com.example.domain.calculator.PrayerTimeCalculator
 import com.example.overlay.BlockOverlayManager
-import com.example.service.ShalatBlockAccessibilityService
+import com.example.service.ShalatLockForegroundService
+import com.example.ui.viewmodel.SystemPermissionStatus
 import java.io.File
 import java.time.Duration
 import java.time.LocalDate
@@ -312,7 +313,7 @@ class ShalatGuardCoreTest {
     fun fullScreenTotalLockOnlyUnlocksOnBlockEndEmergencyPauseOrPhoneCall() {
         // Kunci tampil selama masa blokir aktif, tidak dalam jeda darurat, dan tidak ada panggilan
         assertTrue(
-            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+            ShalatLockForegroundService.shouldLockOverlayBeVisible(
                 isWithinEnabledBlockWindow = true,
                 isInEmergencyPause = false,
                 isPhoneCallActive = false,
@@ -321,7 +322,7 @@ class ShalatGuardCoreTest {
 
         // Kondisi tutup 1: Masa blokir habis atau waktu shalat dinonaktifkan
         assertFalse(
-            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+            ShalatLockForegroundService.shouldLockOverlayBeVisible(
                 isWithinEnabledBlockWindow = false,
                 isInEmergencyPause = false,
                 isPhoneCallActive = false,
@@ -330,7 +331,7 @@ class ShalatGuardCoreTest {
 
         // Kondisi tutup 2: Jeda Akses Darurat 5 menit aktif
         assertFalse(
-            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+            ShalatLockForegroundService.shouldLockOverlayBeVisible(
                 isWithinEnabledBlockWindow = true,
                 isInEmergencyPause = true,
                 isPhoneCallActive = false,
@@ -339,7 +340,7 @@ class ShalatGuardCoreTest {
 
         // Kondisi tutup 3: Ada panggilan telepon masuk / aktif
         assertFalse(
-            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+            ShalatLockForegroundService.shouldLockOverlayBeVisible(
                 isWithinEnabledBlockWindow = true,
                 isInEmergencyPause = false,
                 isPhoneCallActive = true,
@@ -347,13 +348,45 @@ class ShalatGuardCoreTest {
         )
 
         // Deteksi status panggilan telepon via TelephonyManager & AudioManager
-        assertTrue(ShalatBlockAccessibilityService.isCallTelephonyState(TelephonyManager.CALL_STATE_RINGING))
-        assertTrue(ShalatBlockAccessibilityService.isCallTelephonyState(TelephonyManager.CALL_STATE_OFFHOOK))
-        assertFalse(ShalatBlockAccessibilityService.isCallTelephonyState(TelephonyManager.CALL_STATE_IDLE))
+        assertTrue(ShalatLockForegroundService.isCallTelephonyState(TelephonyManager.CALL_STATE_RINGING))
+        assertTrue(ShalatLockForegroundService.isCallTelephonyState(TelephonyManager.CALL_STATE_OFFHOOK))
+        assertFalse(ShalatLockForegroundService.isCallTelephonyState(TelephonyManager.CALL_STATE_IDLE))
 
-        assertTrue(ShalatBlockAccessibilityService.isCallAudioMode(AudioManager.MODE_RINGTONE))
-        assertTrue(ShalatBlockAccessibilityService.isCallAudioMode(AudioManager.MODE_IN_CALL))
-        assertFalse(ShalatBlockAccessibilityService.isCallAudioMode(AudioManager.MODE_NORMAL))
+        assertTrue(ShalatLockForegroundService.isCallAudioMode(AudioManager.MODE_RINGTONE))
+        assertTrue(ShalatLockForegroundService.isCallAudioMode(AudioManager.MODE_IN_CALL))
+        assertFalse(ShalatLockForegroundService.isCallAudioMode(AudioManager.MODE_NORMAL))
+
+        // Indikator "Siap Memblokir" hanya bergantung pada Overlay, Exact Alarm, dan Notifikasi
+        assertTrue(
+            SystemPermissionStatus(
+                hasOverlayPermission = true,
+                canScheduleExactAlarms = true,
+                hasNotificationPermission = true,
+                hasLocationPermission = false,
+                hasPhoneStatePermission = false,
+            ).isReadyToBlock
+        )
+        assertFalse(
+            SystemPermissionStatus(
+                hasOverlayPermission = false,
+                canScheduleExactAlarms = true,
+                hasNotificationPermission = true,
+            ).isReadyToBlock
+        )
+        assertFalse(
+            SystemPermissionStatus(
+                hasOverlayPermission = true,
+                canScheduleExactAlarms = false,
+                hasNotificationPermission = true,
+            ).isReadyToBlock
+        )
+        assertFalse(
+            SystemPermissionStatus(
+                hasOverlayPermission = true,
+                canScheduleExactAlarms = true,
+                hasNotificationPermission = false,
+            ).isReadyToBlock
+        )
     }
 
     @Test

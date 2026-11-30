@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import com.example.data.repository.AppSettingsRepository
 import com.example.data.repository.PrayerName
+import com.example.domain.calculator.PrayerTimeCalculator
+import com.example.service.ShalatLockForegroundService
 import java.time.ZonedDateTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,10 +45,14 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
                                 blockEndEpochMillis = endMillis,
                                 preserveExistingPauseIfSameWindow = false,
                             )
-                            notifyBlockStateChanged(appContext)
+                            ShalatLockForegroundService.startOrSyncLock(
+                                context = appContext,
+                                prayer = prayer,
+                                blockEndEpochMillis = endMillis,
+                            )
                         } else {
                             scheduler.scheduleForSavedSettings()
-                            notifyBlockStateChanged(appContext)
+                            syncLockServiceWithCurrentState(appContext, repository)
                         }
                     }
 
@@ -56,7 +62,7 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
                         )
                         repository.endActiveBlock(expectedPrayer = prayer)
                         scheduler.cancelEmergencyPauseEndAlarm()
-                        notifyBlockStateChanged(appContext)
+                        syncLockServiceWithCurrentState(appContext, repository)
 
                         // Setelah Isya selesai, langsung jadwalkan seluruh waktu shalat esok hari.
                         if (prayer == PrayerName.ISYA) {
@@ -74,12 +80,12 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
                         ) {
                             repository.endActiveBlock(expectedPrayer = state.activePrayer)
                         }
-                        notifyBlockStateChanged(appContext)
+                        syncLockServiceWithCurrentState(appContext, repository)
                     }
 
                     ACTION_RESCHEDULE_DAILY -> {
                         scheduler.scheduleForSavedSettings()
-                        notifyBlockStateChanged(appContext)
+                        syncLockServiceWithCurrentState(appContext, repository)
                     }
                 }
             } finally {
@@ -99,12 +105,74 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
         const val EXTRA_BLOCK_START_MILLIS = "extra_block_start_millis"
         const val EXTRA_BLOCK_END_MILLIS = "extra_block_end_millis"
 
-        fun notifyBlockStateChanged(context: Context) {
+        /**
+         * Menyinkronkan [ShalatLockForegroundService] secara langsung dengan status blokir saat ini:
+         * - Jika sedang dalam jendela blokir waktu shalat yang aktif & tidak dalam jeda darurat:
+         *   langsung aktifkan ForegroundService + layar kunci penuh.
+         * - Jika tidak: hentikan ForegroundService & pastikan layar kunci tertutup.
+         */
+        suspend fun syncLockServiceWithCurrentState(
+            context: Context,
+            repository: AppSettingsRepository = AppSettingsRepository(context),
+            calculator: PrayerTimeCalculator = PrayerTimeCalculator(),
+        ) {
             val appContext = context.applicationContext
-            val updateIntent = Intent(ACTION_BLOCK_STATE_CHANGED).apply {
-                setPackage(appContext.packageName)
+            val settings = repository.getSettingsSnapshot()
+            val nowMillis = System.currentTimeMillis()
+            val stored = settings.activeBlockState
+
+            val storedValid = stored.isWithinBlockWindowAt(nowMillis) &&
+                stored.activePrayer != null &&
+                settings.enabledPrayers.isEnabled(stored.activePrayer)
+
+            if (storedValid) {
+                if (stored.isInEmergencyPauseAt(nowMillis)) {
+                    ShalatLockForegroundService.stopLockService(appContext)
+                } else {
+                    ShalatLockForegroundService.startOrSyncLock(
+                        context = appContext,
+                        prayer = stored.activePrayer,
+                        blockEndEpochMillis = stored.blockEndEpochMillis,
+                    )
+                }
+                return
             }
-            appContext.sendBroadcast(updateIntent)
+
+            val location = settings.savedLocation
+            if (location != null) {
+                val liveWindow = calculator.findActiveBlockWindow(
+                    now = ZonedDateTime.now(),
+                    latitude = location.latitude,
+                    longitude = location.longitude,
+                    ihtiyat = settings.ihtiyatOffsets,
+                    durations = settings.blockDurations,
+                    enabledPrayers = settings.enabledPrayers,
+                )
+                if (liveWindow != null) {
+                    repository.startActiveBlock(
+                        prayer = liveWindow.prayer,
+                        blockStartEpochMillis = liveWindow.blockStartEpochMillis,
+                        blockEndEpochMillis = liveWindow.blockEndEpochMillis,
+                        preserveExistingPauseIfSameWindow = true,
+                    )
+                    val refreshed = repository.getActiveBlockStateSnapshot()
+                    if (!refreshed.isInEmergencyPauseAt(nowMillis)) {
+                        ShalatLockForegroundService.startOrSyncLock(
+                            context = appContext,
+                            prayer = liveWindow.prayer,
+                            blockEndEpochMillis = liveWindow.blockEndEpochMillis,
+                        )
+                    } else {
+                        ShalatLockForegroundService.stopLockService(appContext)
+                    }
+                    return
+                }
+            }
+
+            if (stored.isBlockingActive) {
+                repository.endActiveBlock()
+            }
+            ShalatLockForegroundService.stopLockService(appContext)
         }
     }
 }

@@ -9,11 +9,6 @@ import android.provider.Settings
 
 object PermissionNavigationHelper {
 
-    fun openAccessibilitySettings(context: Context) {
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-        launchSettingsSafely(context, intent)
-    }
-
     fun openOverlaySettings(context: Context) {
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,

@@ -19,24 +19,30 @@ data class ReleaseUpdateInfo(
     val htmlUrl: String,
 )
 
+sealed interface UpdateCheckResult {
+    data class UpdateAvailable(val releaseInfo: ReleaseUpdateInfo) : UpdateCheckResult
+    data object UpToDate : UpdateCheckResult
+    data class Error(val message: String) : UpdateCheckResult
+}
+
 class UpdateChecker(
     private val latestReleaseUrl: String = GITHUB_LATEST_RELEASE_URL,
 ) {
 
     /**
-     * Memeriksa rilis terbaru secara diam-diam di background.
-     * Mengembalikan [ReleaseUpdateInfo] jika terdapat `tag_name` yang lebih baru dari
-     * [currentVersionName] dan memiliki aset `.apk` HTTPS yang valid.
-     * Mengembalikan `null` tanpa melempar error jika offline, gagal jaringan, atau sudah versi terbaru.
+     * Memeriksa rilis terbaru di GitHub secara lengkap untuk tombol "Cek Pembaruan" manual.
+     * Membedakan hasil: ada pembaruan, sudah versi terbaru, atau gagal terhubung (offline/error).
      */
-    suspend fun checkForUpdateSilently(
+    suspend fun checkForUpdate(
         currentVersionName: String = BuildConfig.VERSION_NAME,
-    ): ReleaseUpdateInfo? = withContext(Dispatchers.IO) {
+    ): UpdateCheckResult = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             val url = URL(latestReleaseUrl)
             if (!url.protocol.equals("https", ignoreCase = true)) {
-                return@withContext null
+                return@withContext UpdateCheckResult.Error(
+                    "Alamat server pembaruan tidak valid."
+                )
             }
 
             connection = (url.openConnection() as HttpURLConnection).apply {
@@ -50,23 +56,54 @@ class UpdateChecker(
             }
 
             val responseCode = connection.responseCode
+            if (responseCode == HttpURLConnection.HTTP_NOT_FOUND) {
+                return@withContext UpdateCheckResult.UpToDate
+            }
             if (responseCode != HttpURLConnection.HTTP_OK) {
-                return@withContext null
+                return@withContext UpdateCheckResult.Error(
+                    "Gagal memeriksa pembaruan (kode server $responseCode)."
+                )
             }
 
             val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use {
                 it.readText()
             }
-            parseLatestReleaseJson(
+            val parsedRoot = MinimalJsonParser.parseObjectOrNull(body)
+                ?: return@withContext UpdateCheckResult.Error(
+                    "Respons server pembaruan tidak dapat dibaca."
+                )
+
+            val releaseInfo = parseLatestReleaseJson(
                 jsonBody = body,
                 currentVersionName = currentVersionName,
             )
+            if (releaseInfo != null) {
+                UpdateCheckResult.UpdateAvailable(releaseInfo)
+            } else if (parsedRoot.containsKey("tag_name")) {
+                UpdateCheckResult.UpToDate
+            } else {
+                UpdateCheckResult.Error("Data rilis terbaru belum tersedia.")
+            }
         } catch (_: Exception) {
-            // Diamkan saja jika tidak ada internet atau API tidak dapat dijangkau.
-            null
+            UpdateCheckResult.Error(
+                "Gagal terhubung ke server pembaruan. Periksa koneksi internet Anda."
+            )
         } finally {
             connection?.disconnect()
         }
+    }
+
+    /**
+     * Memeriksa rilis terbaru secara diam-diam di background saat aplikasi dibuka.
+     * Mengembalikan [ReleaseUpdateInfo] jika ada versi lebih baru, atau `null` tanpa pesan error.
+     */
+    suspend fun checkForUpdateSilently(
+        currentVersionName: String = BuildConfig.VERSION_NAME,
+    ): ReleaseUpdateInfo? = when (val result = checkForUpdate(currentVersionName)) {
+        is UpdateCheckResult.UpdateAvailable -> result.releaseInfo
+        UpdateCheckResult.UpToDate,
+        is UpdateCheckResult.Error,
+        -> null
     }
 
     companion object {

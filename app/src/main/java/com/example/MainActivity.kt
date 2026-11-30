@@ -50,6 +50,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ui.components.UpdateDialog
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.ShalatGuardTheme
@@ -250,45 +251,18 @@ fun ShalatGuardApp(
                             HomeScreen(
                                 uiState = uiState,
                                 onRefreshGpsClick = requestLocationOrRefresh,
-                                onRequestLocationPermission = {
-                                    locationPermissionLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.ACCESS_FINE_LOCATION,
-                                            Manifest.permission.ACCESS_COARSE_LOCATION,
-                                        )
-                                    )
-                                },
                                 onOpenOverlaySettings = {
                                     PermissionNavigationHelper.openOverlaySettings(context)
-                                },
-                                onOpenAccessibilitySettings = {
-                                    PermissionNavigationHelper.openAccessibilitySettings(context)
                                 },
                                 onOpenExactAlarmSettings = {
                                     PermissionNavigationHelper.openExactAlarmSettings(context)
                                 },
                                 onRequestNotificationPermission = requestNotificationPermission,
-                                onRequestPhoneStatePermission = requestPhoneStatePermission,
                                 onTogglePrayerEnabled = { prayer, enabled ->
                                     viewModel.setPrayerEnabled(prayer, enabled)
                                 },
                                 onTestBlockOverlayClick = {
                                     viewModel.triggerTestBlockOverlay()
-                                },
-                                onStartUpdateDownload = {
-                                    viewModel.startInAppUpdateDownload()
-                                },
-                                onCancelUpdateDownload = {
-                                    viewModel.cancelInAppUpdateDownload()
-                                },
-                                onOpenInstallPermissionForUpdate = {
-                                    viewModel.openUnknownAppSourcesForUpdate()
-                                },
-                                onLaunchUpdateInstaller = {
-                                    viewModel.triggerDownloadedApkInstall()
-                                },
-                                onDismissUpdateDialog = {
-                                    viewModel.dismissUpdateDialog()
                                 },
                             )
                         }
@@ -311,11 +285,27 @@ fun ShalatGuardApp(
                                 onResetScheduleDefaults = {
                                     viewModel.resetSchedulePreferences()
                                 },
+                                onRequestPhoneStatePermission = requestPhoneStatePermission,
+                                onCheckForUpdateClick = {
+                                    viewModel.checkForAppUpdateManually()
+                                },
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    val activeUpdateState = uiState.updateDialogState
+    if (activeUpdateState != null) {
+        UpdateDialog(
+            updateState = activeUpdateState,
+            onStartDownload = { viewModel.startInAppUpdateDownload() },
+            onCancelDownload = { viewModel.cancelInAppUpdateDownload() },
+            onOpenInstallPermission = { viewModel.openUnknownAppSourcesForUpdate() },
+            onLaunchInstaller = { viewModel.triggerDownloadedApkInstall() },
+            onDismiss = { viewModel.dismissUpdateDialog() },
+        )
     }
 }

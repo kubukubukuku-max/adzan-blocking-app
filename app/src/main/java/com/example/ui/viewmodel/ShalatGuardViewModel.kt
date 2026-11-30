@@ -1,14 +1,11 @@
 package com.example.ui.viewmodel
 
 import android.Manifest
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Application
-import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
-import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -27,10 +24,10 @@ import com.example.domain.calculator.PrayerTimeCalculator
 import com.example.location.LocationHelper
 import com.example.location.LocationResult
 import com.example.overlay.BlockOverlayManager
-import com.example.service.ShalatBlockAccessibilityService
 import com.example.update.ApkDownloadResult
 import com.example.update.ApkDownloader
 import com.example.update.ReleaseUpdateInfo
+import com.example.update.UpdateCheckResult
 import com.example.update.UpdateChecker
 import java.io.File
 import java.time.Instant
@@ -52,30 +49,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class SystemPermissionStatus(
-    val hasLocationPermission: Boolean = false,
     val hasOverlayPermission: Boolean = false,
-    val isAccessibilityEnabled: Boolean = false,
     val canScheduleExactAlarms: Boolean = false,
     val hasNotificationPermission: Boolean = true,
+    val hasLocationPermission: Boolean = false,
     val hasPhoneStatePermission: Boolean = false,
 ) {
-    val allCriticalGranted: Boolean
-        get() = hasLocationPermission &&
-            hasOverlayPermission &&
-            isAccessibilityEnabled &&
-            canScheduleExactAlarms
+    /** Indikator "Siap Memblokir" hanya mengecek Overlay, Exact Alarm, dan Notifikasi. */
+    val isReadyToBlock: Boolean
+        get() = hasOverlayPermission &&
+            canScheduleExactAlarms &&
+            hasNotificationPermission
 
-    val allGranted: Boolean
-        get() = allCriticalGranted && hasNotificationPermission && hasPhoneStatePermission
-
-    val missingCount: Int
+    val missingBlockCount: Int
         get() = listOf(
-            hasLocationPermission,
             hasOverlayPermission,
-            isAccessibilityEnabled,
             canScheduleExactAlarms,
             hasNotificationPermission,
-            hasPhoneStatePermission,
         ).count { !it }
 }
 
@@ -142,6 +132,7 @@ data class ShalatGuardUiState(
     val enabledPrayers: PrayerEnabledConfig = PrayerEnabledConfig(),
     val blockDurations: PrayerDurationConfig = PrayerDurationConfig(),
     val ihtiyatOffsets: PrayerIhtiyatConfig = PrayerIhtiyatConfig(),
+    val isCheckingForUpdate: Boolean = false,
     val updateDialogState: UpdateDialogState? = null,
     val snackbarMessage: String? = null,
 )
@@ -162,6 +153,7 @@ class ShalatGuardViewModel(
     private val nowTickerFlow = MutableStateFlow(System.currentTimeMillis())
     private val permissionStatusFlow = MutableStateFlow(readCurrentPermissionStatus())
     private val isUpdatingLocationFlow = MutableStateFlow(false)
+    private val isCheckingForUpdateFlow = MutableStateFlow(false)
     private val updateDialogStateFlow = MutableStateFlow<UpdateDialogState?>(null)
     private val snackbarMessageFlow = MutableStateFlow<String?>(null)
 
@@ -180,17 +172,20 @@ class ShalatGuardViewModel(
 
     private data class AuxiliaryUiState(
         val isUpdatingLocation: Boolean,
+        val isCheckingForUpdate: Boolean,
         val updateDialogState: UpdateDialogState?,
         val snackbarMessage: String?,
     )
 
     private val auxiliaryFlow = combine(
         isUpdatingLocationFlow,
+        isCheckingForUpdateFlow,
         updateDialogStateFlow,
         snackbarMessageFlow,
-    ) { isUpdatingLocation, updateState, snackbar ->
+    ) { isUpdatingLocation, isCheckingForUpdate, updateState, snackbar ->
         AuxiliaryUiState(
             isUpdatingLocation = isUpdatingLocation,
+            isCheckingForUpdate = isCheckingForUpdate,
             updateDialogState = updateState,
             snackbarMessage = snackbar,
         )
@@ -237,7 +232,7 @@ class ShalatGuardViewModel(
         resumePendingApkInstallIfPermitted()
         viewModelScope.launch(Dispatchers.IO) {
             alarmScheduler.scheduleForSavedSettings()
-            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+            PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
         }
     }
 
@@ -246,6 +241,30 @@ class ShalatGuardViewModel(
             val latestRelease = updateChecker.checkForUpdateSilently()
             if (latestRelease != null && updateDialogStateFlow.value == null) {
                 updateDialogStateFlow.value = UpdateDialogState.Available(latestRelease)
+            }
+        }
+    }
+
+    fun checkForAppUpdateManually() {
+        if (isCheckingForUpdateFlow.value) return
+        viewModelScope.launch {
+            isCheckingForUpdateFlow.value = true
+            try {
+                when (val result = updateChecker.checkForUpdate()) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        updateDialogStateFlow.value = UpdateDialogState.Available(result.releaseInfo)
+                    }
+
+                    UpdateCheckResult.UpToDate -> {
+                        snackbarMessageFlow.value = "Aplikasi sudah versi terbaru"
+                    }
+
+                    is UpdateCheckResult.Error -> {
+                        snackbarMessageFlow.value = result.message
+                    }
+                }
+            } finally {
+                isCheckingForUpdateFlow.value = false
             }
         }
     }
@@ -364,7 +383,7 @@ class ShalatGuardViewModel(
                     is LocationResult.Success -> {
                         withContext(Dispatchers.IO) {
                             alarmScheduler.scheduleForSavedSettings()
-                            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+                            PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
                         }
                         snackbarMessageFlow.value =
                             "Lokasi diperbarui: ${result.location.locationName}"
@@ -403,7 +422,7 @@ class ShalatGuardViewModel(
                 settingsRepository.endActiveBlock(expectedPrayer = prayer)
             }
             alarmScheduler.scheduleForSavedSettings()
-            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+            PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
         }
     }
 
@@ -411,7 +430,7 @@ class ShalatGuardViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             settingsRepository.setBlockDuration(prayer, durationMinutes)
             alarmScheduler.scheduleForSavedSettings()
-            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+            PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
         }
     }
 
@@ -431,7 +450,7 @@ class ShalatGuardViewModel(
                 )
             )
             alarmScheduler.scheduleForSavedSettings()
-            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+            PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
             snackbarMessageFlow.value = "Durasi semua waktu shalat diatur ke $clamped menit."
         }
     }
@@ -441,7 +460,7 @@ class ShalatGuardViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             settingsRepository.setIhtiyat(prayer, clamped)
             alarmScheduler.scheduleForSavedSettings()
-            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+            PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
         }
     }
 
@@ -449,7 +468,7 @@ class ShalatGuardViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             settingsRepository.resetSchedulePreferencesToDefaults()
             alarmScheduler.scheduleForSavedSettings()
-            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+            PrayerAlarmReceiver.syncLockServiceWithCurrentState(appContext)
             snackbarMessageFlow.value =
                 "Semua waktu shalat diaktifkan, durasi blokir (20 mnt) dan ihtiyat (0 mnt) dikembalikan ke default."
         }
@@ -517,6 +536,7 @@ class ShalatGuardViewModel(
                 enabledPrayers = settings.enabledPrayers,
                 blockDurations = settings.blockDurations,
                 ihtiyatOffsets = settings.ihtiyatOffsets,
+                isCheckingForUpdate = aux.isCheckingForUpdate,
                 updateDialogState = aux.updateDialogState,
                 snackbarMessage = aux.snackbarMessage,
             )
@@ -621,6 +641,7 @@ class ShalatGuardViewModel(
             enabledPrayers = enabledPrayers,
             blockDurations = settings.blockDurations,
             ihtiyatOffsets = settings.ihtiyatOffsets,
+            isCheckingForUpdate = aux.isCheckingForUpdate,
             updateDialogState = aux.updateDialogState,
             snackbarMessage = aux.snackbarMessage,
         )
@@ -737,7 +758,6 @@ class ShalatGuardViewModel(
     private fun readCurrentPermissionStatus(): SystemPermissionStatus {
         val hasLocation = locationHelper.hasLocationPermission()
         val hasOverlay = Settings.canDrawOverlays(appContext)
-        val isAccessibility = isShalatBlockAccessibilityEnabled()
         val exactAlarms = alarmScheduler.canScheduleExactAlarms()
         val hasNotifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
@@ -753,45 +773,12 @@ class ShalatGuardViewModel(
         ) == PackageManager.PERMISSION_GRANTED
 
         return SystemPermissionStatus(
-            hasLocationPermission = hasLocation,
             hasOverlayPermission = hasOverlay,
-            isAccessibilityEnabled = isAccessibility,
             canScheduleExactAlarms = exactAlarms,
             hasNotificationPermission = hasNotifications,
+            hasLocationPermission = hasLocation,
             hasPhoneStatePermission = hasPhoneState,
         )
-    }
-
-    private fun isShalatBlockAccessibilityEnabled(): Boolean {
-        val expectedComponent = ComponentName(
-            appContext,
-            ShalatBlockAccessibilityService::class.java,
-        )
-        val fullName = expectedComponent.flattenToString()
-        val shortName = expectedComponent.flattenToShortString()
-
-        val enabledServices = Settings.Secure.getString(
-            appContext.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-        ).orEmpty()
-
-        val enabledTokens = enabledServices.split(':').map { it.trim() }
-        if (enabledTokens.any { it.equals(fullName, ignoreCase = true) || it.equals(shortName, ignoreCase = true) }) {
-            return true
-        }
-
-        val accessibilityManager =
-            appContext.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-                ?: return false
-        val runningServices = accessibilityManager.getEnabledAccessibilityServiceList(
-            AccessibilityServiceInfo.FEEDBACK_ALL_MASK
-        )
-        return runningServices.any { info ->
-            val serviceInfo = info.resolveInfo?.serviceInfo
-            serviceInfo != null &&
-                serviceInfo.packageName == appContext.packageName &&
-                serviceInfo.name == ShalatBlockAccessibilityService::class.java.name
-        }
     }
 
     companion object {

@@ -25,11 +25,8 @@ import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.outlined.AccessAlarm
-import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Notifications
-import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,7 +55,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.repository.PrayerName
-import com.example.ui.components.UpdateDialog
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.HeroCountdownUi
 import com.example.ui.viewmodel.PrayerScheduleRowUi
@@ -69,19 +65,11 @@ import com.example.ui.viewmodel.SystemPermissionStatus
 fun HomeScreen(
     uiState: ShalatGuardUiState,
     onRefreshGpsClick: () -> Unit,
-    onRequestLocationPermission: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
-    onRequestPhoneStatePermission: () -> Unit,
     onTogglePrayerEnabled: (PrayerName, Boolean) -> Unit,
     onTestBlockOverlayClick: () -> Unit,
-    onStartUpdateDownload: () -> Unit,
-    onCancelUpdateDownload: () -> Unit,
-    onOpenInstallPermissionForUpdate: () -> Unit,
-    onLaunchUpdateInstaller: () -> Unit,
-    onDismissUpdateDialog: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
@@ -122,12 +110,9 @@ fun HomeScreen(
                         )
                         PermissionStatusSection(
                             permissions = uiState.permissions,
-                            onRequestLocationPermission = onRequestLocationPermission,
                             onOpenOverlaySettings = onOpenOverlaySettings,
-                            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                             onOpenExactAlarmSettings = onOpenExactAlarmSettings,
                             onRequestNotificationPermission = onRequestNotificationPermission,
-                            onRequestPhoneStatePermission = onRequestPhoneStatePermission,
                         )
                     }
 
@@ -164,12 +149,9 @@ fun HomeScreen(
 
                 PermissionStatusSection(
                     permissions = uiState.permissions,
-                    onRequestLocationPermission = onRequestLocationPermission,
                     onOpenOverlaySettings = onOpenOverlaySettings,
-                    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                     onOpenExactAlarmSettings = onOpenExactAlarmSettings,
                     onRequestNotificationPermission = onRequestNotificationPermission,
-                    onRequestPhoneStatePermission = onRequestPhoneStatePermission,
                 )
 
                 HeroCountdownCard(
@@ -191,18 +173,6 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(8.dp))
             }
         }
-    }
-
-    val activeUpdateState = uiState.updateDialogState
-    if (activeUpdateState != null) {
-        UpdateDialog(
-            updateState = activeUpdateState,
-            onStartDownload = onStartUpdateDownload,
-            onCancelDownload = onCancelUpdateDownload,
-            onOpenInstallPermission = onOpenInstallPermissionForUpdate,
-            onLaunchInstaller = onLaunchUpdateInstaller,
-            onDismiss = onDismissUpdateDialog,
-        )
     }
 }
 
@@ -287,14 +257,11 @@ private fun LocationHeader(
 @Composable
 private fun PermissionStatusSection(
     permissions: SystemPermissionStatus,
-    onRequestLocationPermission: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
-    onRequestPhoneStatePermission: () -> Unit,
 ) {
-    if (permissions.allGranted) {
+    if (permissions.isReadyToBlock) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -358,7 +325,7 @@ private fun PermissionStatusSection(
                     Text(
                         text = stringResource(
                             R.string.permissions_card_subtitle,
-                            permissions.missingCount,
+                            permissions.missingBlockCount,
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
@@ -367,15 +334,6 @@ private fun PermissionStatusSection(
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
-
-            PermissionChecklistRow(
-                icon = Icons.Outlined.AccessibilityNew,
-                title = stringResource(R.string.perm_accessibility_title),
-                subtitle = stringResource(R.string.perm_accessibility_desc),
-                granted = permissions.isAccessibilityEnabled,
-                onActivateClick = onOpenAccessibilitySettings,
-                buttonTestTag = "permission_action_accessibility",
-            )
 
             PermissionChecklistRow(
                 icon = Icons.Outlined.Layers,
@@ -393,24 +351,6 @@ private fun PermissionStatusSection(
                 granted = permissions.canScheduleExactAlarms,
                 onActivateClick = onOpenExactAlarmSettings,
                 buttonTestTag = "permission_action_exact_alarm",
-            )
-
-            PermissionChecklistRow(
-                icon = Icons.Outlined.LocationOn,
-                title = stringResource(R.string.perm_location_title),
-                subtitle = stringResource(R.string.perm_location_desc),
-                granted = permissions.hasLocationPermission,
-                onActivateClick = onRequestLocationPermission,
-                buttonTestTag = "permission_action_location",
-            )
-
-            PermissionChecklistRow(
-                icon = Icons.Outlined.PhoneInTalk,
-                title = stringResource(R.string.perm_phone_state_title),
-                subtitle = stringResource(R.string.perm_phone_state_desc),
-                granted = permissions.hasPhoneStatePermission,
-                onActivateClick = onRequestPhoneStatePermission,
-                buttonTestTag = "permission_action_phone_state",
             )
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
