@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Deteksi lokasi GPS otomatis untuk perhitungan jadwal shalat offline -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -12,11 +11,6 @@
     <!-- Memicu jadwal pemblokiran tepat 1 menit sebelum waktu azan -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
-
-    <!-- Membaca seluruh daftar aplikasi terinstal untuk konfigurasi menu Whitelist -->
-    <uses-permission
-        android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
 
     <!-- Menjadwalkan ulang alarm waktu shalat secara otomatis setelah perangkat restart -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -55,7 +49,7 @@
             </intent-filter>
         </activity>
 
-        <!-- AccessibilityService untuk deteksi aplikasi aktif real-time dan eksekusi mode Whitelist -->
+        <!-- AccessibilityService untuk menjaga Mode Kunci Total (Full-Screen Lock) selama waktu shalat -->
         <service
             android:name=".service.ShalatBlockAccessibilityService"
             android:enabled="true"
