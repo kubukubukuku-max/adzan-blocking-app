@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.shalatguard.k9m4vx"
     minSdk = 29
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0.0"
+    versionCode = 4
+    versionName = "1.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

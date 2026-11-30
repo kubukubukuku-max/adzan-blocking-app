@@ -57,12 +57,12 @@ jobs:
               -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
               --stacktrace
             echo "APK_PATH=app/build/outputs/apk/release/*.apk" >> "$GITHUB_ENV"
-            echo "ARTIFACT_NAME=ShalatGuard-v1.0.0-release-apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=ShalatGuard-v1.2.0-release-apk" >> "$GITHUB_ENV"
           else
             echo "Release signing secrets not fully configured. Falling back to debug APK..."
             gradle :app:assembleDebug --stacktrace
             echo "APK_PATH=app/build/outputs/apk/debug/*.apk" >> "$GITHUB_ENV"
-            echo "ARTIFACT_NAME=ShalatGuard-v1.0.0-debug-apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=ShalatGuard-v1.2.0-debug-apk" >> "$GITHUB_ENV"
           fi
 
       - name: Clean up decoded keystore

@@ -5,16 +5,11 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.alarm.PrayerAlarmReceiver
@@ -23,6 +18,7 @@ import com.example.data.repository.ActiveBlockState
 import com.example.data.repository.AppSettings
 import com.example.data.repository.AppSettingsRepository
 import com.example.data.repository.PrayerDurationConfig
+import com.example.data.repository.PrayerEnabledConfig
 import com.example.data.repository.PrayerIhtiyatConfig
 import com.example.data.repository.PrayerName
 import com.example.domain.calculator.DailyPrayerSchedule
@@ -32,13 +28,19 @@ import com.example.location.LocationHelper
 import com.example.location.LocationResult
 import com.example.overlay.BlockOverlayManager
 import com.example.service.ShalatBlockAccessibilityService
+import com.example.update.ApkDownloadResult
+import com.example.update.ApkDownloader
+import com.example.update.ReleaseUpdateInfo
+import com.example.update.UpdateChecker
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -55,6 +57,7 @@ data class SystemPermissionStatus(
     val isAccessibilityEnabled: Boolean = false,
     val canScheduleExactAlarms: Boolean = false,
     val hasNotificationPermission: Boolean = true,
+    val hasPhoneStatePermission: Boolean = false,
 ) {
     val allCriticalGranted: Boolean
         get() = hasLocationPermission &&
@@ -63,7 +66,7 @@ data class SystemPermissionStatus(
             canScheduleExactAlarms
 
     val allGranted: Boolean
-        get() = allCriticalGranted && hasNotificationPermission
+        get() = allCriticalGranted && hasNotificationPermission && hasPhoneStatePermission
 
     val missingCount: Int
         get() = listOf(
@@ -72,15 +75,9 @@ data class SystemPermissionStatus(
             isAccessibilityEnabled,
             canScheduleExactAlarms,
             hasNotificationPermission,
+            hasPhoneStatePermission,
         ).count { !it }
 }
-
-data class InstalledAppUi(
-    val packageName: String,
-    val appName: String,
-    val icon: ImageBitmap?,
-    val isSystemApp: Boolean,
-)
 
 data class PrayerScheduleRowUi(
     val prayer: PrayerName,
@@ -88,6 +85,7 @@ data class PrayerScheduleRowUi(
     val blockRangeText: String,
     val ihtiyatMinutes: Int,
     val blockDurationMinutes: Int,
+    val isEnabled: Boolean,
     val isCurrentlyBlocking: Boolean,
     val isNextUpcoming: Boolean,
 )
@@ -96,12 +94,43 @@ data class HeroCountdownUi(
     val hasLocation: Boolean = false,
     val isBlockingActive: Boolean = false,
     val isInEmergencyPause: Boolean = false,
+    val hasAnyEnabledPrayer: Boolean = true,
     val focusPrayer: PrayerName? = null,
     val statusBadge: String = "Menunggu Lokasi",
     val countdownText: String = "--:--",
     val headlineText: String = "Atur lokasi untuk mulai menghitung jadwal shalat",
     val detailText: String = "Tekan Perbarui GPS di atas agar jadwal offline Kemenag RI otomatis terhitung.",
 )
+
+sealed interface UpdateDialogState {
+    val releaseInfo: ReleaseUpdateInfo
+
+    data class Available(
+        override val releaseInfo: ReleaseUpdateInfo,
+    ) : UpdateDialogState
+
+    data class Downloading(
+        override val releaseInfo: ReleaseUpdateInfo,
+        val progressPercent: Int = 0,
+        val downloadedBytes: Long = 0L,
+        val totalBytes: Long = -1L,
+    ) : UpdateDialogState
+
+    data class NeedsInstallPermission(
+        override val releaseInfo: ReleaseUpdateInfo,
+        val apkFile: File,
+    ) : UpdateDialogState
+
+    data class ReadyToInstall(
+        override val releaseInfo: ReleaseUpdateInfo,
+        val apkFile: File,
+    ) : UpdateDialogState
+
+    data class Error(
+        override val releaseInfo: ReleaseUpdateInfo,
+        val errorMessage: String,
+    ) : UpdateDialogState
+}
 
 data class ShalatGuardUiState(
     val locationName: String? = null,
@@ -110,11 +139,10 @@ data class ShalatGuardUiState(
     val permissions: SystemPermissionStatus = SystemPermissionStatus(),
     val heroState: HeroCountdownUi = HeroCountdownUi(),
     val prayerRows: List<PrayerScheduleRowUi> = emptyList(),
+    val enabledPrayers: PrayerEnabledConfig = PrayerEnabledConfig(),
     val blockDurations: PrayerDurationConfig = PrayerDurationConfig(),
     val ihtiyatOffsets: PrayerIhtiyatConfig = PrayerIhtiyatConfig(),
-    val whitelistedPackages: Set<String> = emptySet(),
-    val installedApps: List<InstalledAppUi> = emptyList(),
-    val isLoadingInstalledApps: Boolean = false,
+    val updateDialogState: UpdateDialogState? = null,
     val snackbarMessage: String? = null,
 )
 
@@ -128,14 +156,16 @@ class ShalatGuardViewModel(
     private val prayerCalculator = PrayerTimeCalculator()
     private val alarmScheduler = PrayerAlarmScheduler(appContext, settingsRepository, prayerCalculator)
     private val testOverlayManager = BlockOverlayManager(appContext)
+    private val updateChecker = UpdateChecker()
+    private val apkDownloader = ApkDownloader(appContext)
 
     private val nowTickerFlow = MutableStateFlow(System.currentTimeMillis())
     private val permissionStatusFlow = MutableStateFlow(readCurrentPermissionStatus())
     private val isUpdatingLocationFlow = MutableStateFlow(false)
-    private val installedAppsFlow = MutableStateFlow<List<InstalledAppUi>>(emptyList())
-    private val isLoadingAppsFlow = MutableStateFlow(false)
+    private val updateDialogStateFlow = MutableStateFlow<UpdateDialogState?>(null)
     private val snackbarMessageFlow = MutableStateFlow<String?>(null)
 
+    private var downloadUpdateJob: Job? = null
     private var cachedScheduleKey: ScheduleCacheKey? = null
     private var cachedSchedule: DailyPrayerSchedule? = null
 
@@ -150,21 +180,18 @@ class ShalatGuardViewModel(
 
     private data class AuxiliaryUiState(
         val isUpdatingLocation: Boolean,
-        val installedApps: List<InstalledAppUi>,
-        val isLoadingApps: Boolean,
+        val updateDialogState: UpdateDialogState?,
         val snackbarMessage: String?,
     )
 
     private val auxiliaryFlow = combine(
         isUpdatingLocationFlow,
-        installedAppsFlow,
-        isLoadingAppsFlow,
+        updateDialogStateFlow,
         snackbarMessageFlow,
-    ) { isUpdatingLocation, apps, isLoadingApps, snackbar ->
+    ) { isUpdatingLocation, updateState, snackbar ->
         AuxiliaryUiState(
             isUpdatingLocation = isUpdatingLocation,
-            installedApps = apps,
-            isLoadingApps = isLoadingApps,
+            updateDialogState = updateState,
             snackbarMessage = snackbar,
         )
     }
@@ -192,9 +219,11 @@ class ShalatGuardViewModel(
     init {
         startRealtimeClockTicker()
         resyncScheduleOnResume()
+        checkForAppUpdateSilently()
     }
 
     override fun onCleared() {
+        downloadUpdateJob?.cancel()
         testOverlayManager.hide()
         super.onCleared()
     }
@@ -205,9 +234,124 @@ class ShalatGuardViewModel(
 
     fun resyncScheduleOnResume() {
         refreshPermissions()
+        resumePendingApkInstallIfPermitted()
         viewModelScope.launch(Dispatchers.IO) {
             alarmScheduler.scheduleForSavedSettings()
             PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
+        }
+    }
+
+    private fun checkForAppUpdateSilently() {
+        viewModelScope.launch {
+            val latestRelease = updateChecker.checkForUpdateSilently()
+            if (latestRelease != null && updateDialogStateFlow.value == null) {
+                updateDialogStateFlow.value = UpdateDialogState.Available(latestRelease)
+            }
+        }
+    }
+
+    fun startInAppUpdateDownload() {
+        val currentState = updateDialogStateFlow.value ?: return
+        if (currentState is UpdateDialogState.Downloading) return
+        val release = currentState.releaseInfo
+
+        downloadUpdateJob?.cancel()
+        updateDialogStateFlow.value = UpdateDialogState.Downloading(
+            releaseInfo = release,
+            progressPercent = 0,
+            downloadedBytes = 0L,
+            totalBytes = release.apkSizeBytes,
+        )
+
+        downloadUpdateJob = viewModelScope.launch {
+            try {
+                val result = apkDownloader.downloadApk(
+                    downloadUrl = release.apkDownloadUrl,
+                    expectedSizeBytes = release.apkSizeBytes,
+                ) { percent, downloadedBytes, totalBytes ->
+                    updateDialogStateFlow.value = UpdateDialogState.Downloading(
+                        releaseInfo = release,
+                        progressPercent = percent,
+                        downloadedBytes = downloadedBytes,
+                        totalBytes = totalBytes,
+                    )
+                }
+
+                when (result) {
+                    is ApkDownloadResult.Success -> {
+                        handleApkDownloadCompleted(release, result.apkFile)
+                    }
+
+                    is ApkDownloadResult.Error -> {
+                        updateDialogStateFlow.value = UpdateDialogState.Error(
+                            releaseInfo = release,
+                            errorMessage = result.message,
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Dibatalkan pengguna — state sudah diperbarui di cancelInAppUpdateDownload().
+            }
+        }
+    }
+
+    fun cancelInAppUpdateDownload() {
+        downloadUpdateJob?.cancel()
+        downloadUpdateJob = null
+        val release = updateDialogStateFlow.value?.releaseInfo
+        updateDialogStateFlow.value = release?.let { UpdateDialogState.Available(it) }
+    }
+
+    fun openUnknownAppSourcesForUpdate() {
+        apkDownloader.openUnknownAppSourcesSettings()
+    }
+
+    fun triggerDownloadedApkInstall() {
+        val state = updateDialogStateFlow.value ?: return
+        val apkFile = when (state) {
+            is UpdateDialogState.ReadyToInstall -> state.apkFile
+            is UpdateDialogState.NeedsInstallPermission -> state.apkFile
+            else -> return
+        }
+        handleApkDownloadCompleted(state.releaseInfo, apkFile)
+    }
+
+    fun dismissUpdateDialog() {
+        if (updateDialogStateFlow.value is UpdateDialogState.Downloading) return
+        updateDialogStateFlow.value = null
+    }
+
+    private fun handleApkDownloadCompleted(
+        release: ReleaseUpdateInfo,
+        apkFile: File,
+    ) {
+        if (!apkDownloader.canRequestPackageInstalls()) {
+            updateDialogStateFlow.value = UpdateDialogState.NeedsInstallPermission(
+                releaseInfo = release,
+                apkFile = apkFile,
+            )
+            apkDownloader.openUnknownAppSourcesSettings()
+            return
+        }
+
+        updateDialogStateFlow.value = UpdateDialogState.ReadyToInstall(
+            releaseInfo = release,
+            apkFile = apkFile,
+        )
+        val launched = apkDownloader.launchApkInstaller(apkFile)
+        if (!launched) {
+            updateDialogStateFlow.value = UpdateDialogState.Error(
+                releaseInfo = release,
+                errorMessage = "Gagal membuka installer Android. Coba tekan Instal Sekarang kembali.",
+            )
+        }
+    }
+
+    private fun resumePendingApkInstallIfPermitted() {
+        val pendingState = updateDialogStateFlow.value as? UpdateDialogState.NeedsInstallPermission
+            ?: return
+        if (apkDownloader.canRequestPackageInstalls()) {
+            handleApkDownloadCompleted(pendingState.releaseInfo, pendingState.apkFile)
         }
     }
 
@@ -249,6 +393,17 @@ class ShalatGuardViewModel(
                 isUpdatingLocationFlow.value = false
                 refreshPermissions()
             }
+        }
+    }
+
+    fun setPrayerEnabled(prayer: PrayerName, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepository.setPrayerEnabled(prayer, enabled)
+            if (!enabled) {
+                settingsRepository.endActiveBlock(expectedPrayer = prayer)
+            }
+            alarmScheduler.scheduleForSavedSettings()
+            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
         }
     }
 
@@ -295,31 +450,8 @@ class ShalatGuardViewModel(
             settingsRepository.resetSchedulePreferencesToDefaults()
             alarmScheduler.scheduleForSavedSettings()
             PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
-            snackbarMessageFlow.value = "Durasi blokir (20 mnt) dan ihtiyat (0 mnt) dikembalikan ke default."
-        }
-    }
-
-    fun toggleWhitelistedPackage(packageName: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsRepository.toggleWhitelistedPackage(packageName)
-            PrayerAlarmReceiver.notifyBlockStateChanged(appContext)
-        }
-    }
-
-    fun loadInstalledAppsIfNeeded(forceReload: Boolean = false) {
-        if (isLoadingAppsFlow.value) return
-        if (!forceReload && installedAppsFlow.value.isNotEmpty()) return
-
-        viewModelScope.launch {
-            isLoadingAppsFlow.value = true
-            try {
-                val loaded = withContext(Dispatchers.IO) {
-                    queryLaunchableInstalledApps()
-                }
-                installedAppsFlow.value = loaded
-            } finally {
-                isLoadingAppsFlow.value = false
-            }
+            snackbarMessageFlow.value =
+                "Semua waktu shalat diaktifkan, durasi blokir (20 mnt) dan ihtiyat (0 mnt) dikembalikan ke default."
         }
     }
 
@@ -327,20 +459,16 @@ class ShalatGuardViewModel(
         refreshPermissions()
         if (!testOverlayManager.canDrawOverlays()) {
             snackbarMessageFlow.value =
-                "Aktifkan izin Display Over Other Apps terlebih dahulu untuk menguji layar blokir."
+                "Aktifkan izin Display Over Other Apps terlebih dahulu untuk menguji layar kunci."
             return
         }
 
         val previewPrayer = uiState.value.heroState.focusPrayer ?: PrayerName.ZUHUR
         val previewEndMillis = System.currentTimeMillis() + TEST_OVERLAY_DURATION_MILLIS
 
-        testOverlayManager.show(
+        testOverlayManager.showOverlay(
             prayer = previewPrayer,
             blockEndEpochMillis = previewEndMillis,
-            onCloseApp = {
-                testOverlayManager.hide()
-                snackbarMessageFlow.value = "Simulasi layar blokir ditutup."
-            },
             onEmergencyGranted = { reason ->
                 testOverlayManager.hide()
                 snackbarMessageFlow.value =
@@ -348,6 +476,10 @@ class ShalatGuardViewModel(
             },
             onBlockExpired = {
                 testOverlayManager.hide()
+            },
+            isTestPreview = true,
+            onTestDismissed = {
+                snackbarMessageFlow.value = "Simulasi layar kunci total ditutup."
             },
         )
     }
@@ -378,13 +510,14 @@ class ShalatGuardViewModel(
                 coordinatesText = null,
                 isUpdatingLocation = aux.isUpdatingLocation,
                 permissions = permissions,
-                heroState = HeroCountdownUi(),
+                heroState = HeroCountdownUi(
+                    hasAnyEnabledPrayer = settings.enabledPrayers.hasAnyEnabled(),
+                ),
                 prayerRows = emptyList(),
+                enabledPrayers = settings.enabledPrayers,
                 blockDurations = settings.blockDurations,
                 ihtiyatOffsets = settings.ihtiyatOffsets,
-                whitelistedPackages = settings.whitelistedPackages,
-                installedApps = aux.installedApps,
-                isLoadingInstalledApps = aux.isLoadingApps,
+                updateDialogState = aux.updateDialogState,
                 snackbarMessage = aux.snackbarMessage,
             )
         }
@@ -392,6 +525,7 @@ class ShalatGuardViewModel(
         val zoneId = ZoneId.systemDefault()
         val nowZoned = Instant.ofEpochMilli(nowMillis).atZone(zoneId)
         val today = nowZoned.toLocalDate()
+        val enabledPrayers = settings.enabledPrayers
 
         val schedule = getOrComputeDailySchedule(
             latitude = location.latitude,
@@ -402,28 +536,39 @@ class ShalatGuardViewModel(
             durations = settings.blockDurations,
         )
 
-        val liveActiveWindow = schedule.windows.firstOrNull { it.isBlockingAt(nowZoned) }
-            ?: prayerCalculator.findActiveBlockWindow(
-                now = nowZoned,
-                latitude = location.latitude,
-                longitude = location.longitude,
-                ihtiyat = settings.ihtiyatOffsets,
-                durations = settings.blockDurations,
-            )
-
-        val storedActive = settings.activeBlockState
-        val isBlockingWindowNow = liveActiveWindow != null || storedActive.isWithinBlockWindowAt(nowMillis)
-        val isInEmergencyPause = isBlockingWindowNow && storedActive.isInEmergencyPauseAt(nowMillis)
-
-        val nextWindow = prayerCalculator.findNextBlockWindow(
+        val liveActiveWindow = schedule.windows.firstOrNull {
+            enabledPrayers.isEnabled(it.prayer) && it.isBlockingAt(nowZoned)
+        } ?: prayerCalculator.findActiveBlockWindow(
             now = nowZoned,
             latitude = location.latitude,
             longitude = location.longitude,
             ihtiyat = settings.ihtiyatOffsets,
             durations = settings.blockDurations,
+            enabledPrayers = enabledPrayers,
         )
 
-        val activePrayer = liveActiveWindow?.prayer ?: storedActive.activePrayer
+        val storedActive = settings.activeBlockState
+        val storedActiveStillEnabled = storedActive.isWithinBlockWindowAt(nowMillis) &&
+            storedActive.activePrayer != null &&
+            enabledPrayers.isEnabled(storedActive.activePrayer)
+
+        val isBlockingWindowNow = liveActiveWindow != null || storedActiveStillEnabled
+        val isInEmergencyPause = isBlockingWindowNow && storedActive.isInEmergencyPauseAt(nowMillis)
+
+        val nextWindow = prayerCalculator.findNextEnabledBlockWindow(
+            now = nowZoned,
+            latitude = location.latitude,
+            longitude = location.longitude,
+            ihtiyat = settings.ihtiyatOffsets,
+            durations = settings.blockDurations,
+            enabledPrayers = enabledPrayers,
+        )
+
+        val activePrayer = liveActiveWindow?.prayer ?: if (storedActiveStillEnabled) {
+            storedActive.activePrayer
+        } else {
+            null
+        }
         val activeEndMillis = liveActiveWindow?.blockEndEpochMillis
             ?: storedActive.blockEndEpochMillis
 
@@ -439,16 +584,24 @@ class ShalatGuardViewModel(
         )
 
         val rows = schedule.windows.map { window ->
+            val isEnabled = enabledPrayers.isEnabled(window.prayer)
             val startFormatted = window.blockStartTime.format(TIME_FORMATTER)
             val endFormatted = window.blockEndTime.format(TIME_FORMATTER)
             PrayerScheduleRowUi(
                 prayer = window.prayer,
                 correctedTimeText = window.correctedPrayerTime.format(TIME_FORMATTER),
-                blockRangeText = "Blokir $startFormatted – $endFormatted",
+                blockRangeText = if (isEnabled) {
+                    "Kunci $startFormatted – $endFormatted"
+                } else {
+                    "Blokir nonaktif"
+                },
                 ihtiyatMinutes = window.ihtiyatMinutes,
                 blockDurationMinutes = window.blockDurationMinutes,
-                isCurrentlyBlocking = isBlockingWindowNow && activePrayer == window.prayer,
-                isNextUpcoming = !isBlockingWindowNow &&
+                isEnabled = isEnabled,
+                isCurrentlyBlocking = isEnabled && isBlockingWindowNow && activePrayer == window.prayer,
+                isNextUpcoming = isEnabled &&
+                    !isBlockingWindowNow &&
+                    nextWindow != null &&
                     nextWindow.prayer == window.prayer &&
                     nextWindow.correctedPrayerTime.toLocalDate() == today,
             )
@@ -465,11 +618,10 @@ class ShalatGuardViewModel(
             permissions = permissions,
             heroState = heroState,
             prayerRows = rows,
+            enabledPrayers = enabledPrayers,
             blockDurations = settings.blockDurations,
             ihtiyatOffsets = settings.ihtiyatOffsets,
-            whitelistedPackages = settings.whitelistedPackages,
-            installedApps = aux.installedApps,
-            isLoadingInstalledApps = aux.isLoadingApps,
+            updateDialogState = aux.updateDialogState,
             snackbarMessage = aux.snackbarMessage,
         )
     }
@@ -482,7 +634,7 @@ class ShalatGuardViewModel(
         activePrayer: PrayerName?,
         activeEndMillis: Long,
         storedActive: ActiveBlockState,
-        nextWindow: PrayerBlockWindow,
+        nextWindow: PrayerBlockWindow?,
     ): HeroCountdownUi {
         if (isBlockingWindowNow && activePrayer != null && activeEndMillis > nowMillis) {
             val endTimeFormatted = Instant.ofEpochMilli(activeEndMillis)
@@ -495,11 +647,12 @@ class ShalatGuardViewModel(
                     hasLocation = true,
                     isBlockingActive = true,
                     isInEmergencyPause = true,
+                    hasAnyEnabledPrayer = true,
                     focusPrayer = activePrayer,
                     statusBadge = "Jeda Darurat Aktif",
                     countdownText = formatCountdown(pauseRemaining),
                     headlineText = "Waktu ${activePrayer.displayName} (Dijeda 5 Menit)",
-                    detailText = "Otomatis terkunci kembali setelah jeda selesai • Blokir berakhir $endTimeFormatted",
+                    detailText = "Layar otomatis terkunci kembali setelah jeda selesai • Berakhir $endTimeFormatted",
                 )
             }
 
@@ -508,11 +661,26 @@ class ShalatGuardViewModel(
                 hasLocation = true,
                 isBlockingActive = true,
                 isInEmergencyPause = false,
+                hasAnyEnabledPrayer = true,
                 focusPrayer = activePrayer,
-                statusBadge = "Blokir Sedang Aktif",
+                statusBadge = "Kunci Total Aktif",
                 countdownText = formatCountdown(remainingBlock),
                 headlineText = "Waktu ${activePrayer.displayName}",
-                detailText = "Aplikasi non-whitelist terkunci hingga pukul $endTimeFormatted",
+                detailText = "Seluruh layar terkunci hingga pukul $endTimeFormatted",
+            )
+        }
+
+        if (nextWindow == null) {
+            return HeroCountdownUi(
+                hasLocation = true,
+                isBlockingActive = false,
+                isInEmergencyPause = false,
+                hasAnyEnabledPrayer = false,
+                focusPrayer = null,
+                statusBadge = "Semua Jadwal Nonaktif",
+                countdownText = "--:--",
+                headlineText = "Tidak ada waktu shalat yang dikunci",
+                detailText = "Aktifkan minimal satu sakelar waktu shalat di bawah untuk menjadwalkan kunci layar otomatis.",
             )
         }
 
@@ -524,11 +692,12 @@ class ShalatGuardViewModel(
             hasLocation = true,
             isBlockingActive = false,
             isInEmergencyPause = false,
+            hasAnyEnabledPrayer = true,
             focusPrayer = nextWindow.prayer,
-            statusBadge = "Menuju Blokir Berikutnya",
+            statusBadge = "Menuju Kunci Berikutnya",
             countdownText = formatCountdown(untilNextBlock),
-            headlineText = "Blokir ${nextWindow.prayer.displayName} pukul $blockStartFormatted",
-            detailText = "Azan ${nextWindow.prayer.displayName} $prayerTimeFormatted • Durasi blokir ${nextWindow.blockDurationMinutes} menit",
+            headlineText = "Kunci ${nextWindow.prayer.displayName} pukul $blockStartFormatted",
+            detailText = "Azan ${nextWindow.prayer.displayName} $prayerTimeFormatted • Durasi kunci ${nextWindow.blockDurationMinutes} menit",
         )
     }
 
@@ -578,6 +747,10 @@ class ShalatGuardViewModel(
         } else {
             true
         }
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_PHONE_STATE,
+        ) == PackageManager.PERMISSION_GRANTED
 
         return SystemPermissionStatus(
             hasLocationPermission = hasLocation,
@@ -585,6 +758,7 @@ class ShalatGuardViewModel(
             isAccessibilityEnabled = isAccessibility,
             canScheduleExactAlarms = exactAlarms,
             hasNotificationPermission = hasNotifications,
+            hasPhoneStatePermission = hasPhoneState,
         )
     }
 
@@ -620,51 +794,9 @@ class ShalatGuardViewModel(
         }
     }
 
-    private fun queryLaunchableInstalledApps(): List<InstalledAppUi> {
-        val packageManager = appContext.packageManager
-        val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-        }
-        val resolveInfos = packageManager.queryIntentActivities(
-            launcherIntent,
-            PackageManager.MATCH_ALL,
-        )
-
-        val uniqueByPackage = LinkedHashMap<String, InstalledAppUi>()
-        for (resolveInfo in resolveInfos) {
-            val activityInfo = resolveInfo.activityInfo ?: continue
-            val pkg = activityInfo.packageName ?: continue
-            if (pkg == appContext.packageName || uniqueByPackage.containsKey(pkg)) {
-                continue
-            }
-
-            val label = resolveInfo.loadLabel(packageManager)?.toString()?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: pkg
-            val isSystem = (activityInfo.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            val iconBitmap = try {
-                resolveInfo.loadIcon(packageManager)
-                    ?.toBitmap(width = APP_ICON_SIZE_PX, height = APP_ICON_SIZE_PX)
-                    ?.asImageBitmap()
-            } catch (_: Exception) {
-                null
-            }
-
-            uniqueByPackage[pkg] = InstalledAppUi(
-                packageName = pkg,
-                appName = label,
-                icon = iconBitmap,
-                isSystemApp = isSystem,
-            )
-        }
-
-        return uniqueByPackage.values.sortedBy { it.appName.lowercase(Locale.getDefault()) }
-    }
-
     companion object {
         const val MIN_UI_IHTIYAT_MINUTES = -15
         const val MAX_UI_IHTIYAT_MINUTES = 60
-        private const val APP_ICON_SIZE_PX = 96
         private const val TEST_OVERLAY_DURATION_MILLIS = 5 * 60 * 1000L
         private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 

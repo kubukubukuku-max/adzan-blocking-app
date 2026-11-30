@@ -1,12 +1,17 @@
 package com.example
 
+import android.media.AudioManager
+import android.telephony.TelephonyManager
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.batoulapps.adhan.Madhab
 import com.example.data.repository.AppSettingsRepository
 import com.example.data.repository.PrayerDurationConfig
+import com.example.data.repository.PrayerEnabledConfig
 import com.example.data.repository.PrayerIhtiyatConfig
 import com.example.data.repository.PrayerName
 import com.example.domain.calculator.PrayerTimeCalculator
+import com.example.overlay.BlockOverlayManager
+import com.example.service.ShalatBlockAccessibilityService
 import java.io.File
 import java.time.Duration
 import java.time.LocalDate
@@ -118,7 +123,7 @@ class ShalatGuardCoreTest {
     }
 
     @Test
-    fun findActiveAndNextBlockWindowHandlesBoundariesAndMidnightRollover() {
+    fun findActiveAndNextEnabledBlockWindowRespectsPerPrayerSwitches() {
         val jakartaLat = -6.2088
         val jakartaLon = 106.8456
         val date = LocalDate.of(2026, 6, 15)
@@ -132,42 +137,68 @@ class ShalatGuardCoreTest {
         )
         val zuhur = schedule.windowFor(PrayerName.ZUHUR)
 
-        assertNull(
-            calculator.findActiveBlockWindow(
-                now = zuhur.blockStartTime.minusSeconds(1),
-                latitude = jakartaLat,
-                longitude = jakartaLon,
-            )
-        )
-
-        val activeAtStart = calculator.findActiveBlockWindow(
-            now = zuhur.blockStartTime,
+        // Saat Zuhur aktif -> terdeteksi sebagai jendela aktif
+        val activeWhenEnabled = calculator.findActiveBlockWindow(
+            now = zuhur.blockStartTime.plusMinutes(2),
             latitude = jakartaLat,
             longitude = jakartaLon,
+            enabledPrayers = PrayerEnabledConfig(zuhurEnabled = true),
         )
-        assertNotNull(activeAtStart)
-        assertEquals(PrayerName.ZUHUR, activeAtStart?.prayer)
+        assertNotNull(activeWhenEnabled)
+        assertEquals(PrayerName.ZUHUR, activeWhenEnabled?.prayer)
 
+        // Saat Zuhur dimatikan -> TIDAK mengembalikan blokir aktif dan langsung melompat ke Asar
+        val onlyZuhurDisabled = PrayerEnabledConfig(zuhurEnabled = false)
         assertNull(
             calculator.findActiveBlockWindow(
-                now = zuhur.blockEndTime,
+                now = zuhur.blockStartTime.plusMinutes(2),
                 latitude = jakartaLat,
                 longitude = jakartaLon,
+                enabledPrayers = onlyZuhurDisabled,
+            )
+        )
+        val nextSkippingZuhur = calculator.findNextEnabledBlockWindow(
+            now = zuhur.blockStartTime.minusMinutes(10),
+            latitude = jakartaLat,
+            longitude = jakartaLon,
+            enabledPrayers = onlyZuhurDisabled,
+        )
+        assertNotNull(nextSkippingZuhur)
+        assertEquals(PrayerName.ASAR, nextSkippingZuhur?.prayer)
+
+        // Saat semua 5 waktu shalat dimatikan -> mengembalikan null
+        val allDisabled = PrayerEnabledConfig(
+            subuhEnabled = false,
+            zuhurEnabled = false,
+            asarEnabled = false,
+            maghribEnabled = false,
+            isyaEnabled = false,
+        )
+        assertFalse(allDisabled.hasAnyEnabled())
+        assertNull(
+            calculator.findNextEnabledBlockWindow(
+                now = ZonedDateTime.of(2026, 6, 15, 8, 0, 0, 0, wib),
+                latitude = jakartaLat,
+                longitude = jakartaLon,
+                enabledPrayers = allDisabled,
             )
         )
 
+        // Rollover tengah malam menuju Subuh esok hari
         val lateNight = ZonedDateTime.of(2026, 6, 15, 23, 30, 0, 0, wib)
-        val nextAfterIsya = calculator.findNextBlockWindow(
+        val nextAfterIsya = calculator.findNextEnabledBlockWindow(
             now = lateNight,
             latitude = jakartaLat,
             longitude = jakartaLon,
+            enabledPrayers = PrayerEnabledConfig(),
         )
-        assertEquals(PrayerName.SUBUH, nextAfterIsya.prayer)
-        assertEquals(LocalDate.of(2026, 6, 16), nextAfterIsya.correctedPrayerTime.toLocalDate())
+        assertNotNull(nextAfterIsya)
+        assertEquals(PrayerName.SUBUH, nextAfterIsya?.prayer)
+        assertEquals(LocalDate.of(2026, 6, 16), nextAfterIsya?.correctedPrayerTime?.toLocalDate())
     }
 
     @Test
-    fun appSettingsRepositoryPersistsLocationDurationsIhtiyatAndWhitelist() = runTest {
+    fun appSettingsRepositoryPersistsLocationDurationsIhtiyatAndPrayerEnabledToggles() = runTest {
         val dataStoreScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         try {
             val testFile = File(tempFolder.newFolder(), "test_shalat_guard.preferences_pb")
@@ -179,17 +210,12 @@ class ShalatGuardCoreTest {
 
             val initial = repository.getSettingsSnapshot()
             assertNull(initial.savedLocation)
+            // Default semua 5 waktu shalat wajib true
+            for (prayer in PrayerName.entries) {
+                assertTrue(initial.enabledPrayers.isEnabled(prayer))
+            }
             assertEquals(20, initial.blockDurations.subuhMinutes)
-            assertEquals(20, initial.blockDurations.zuhurMinutes)
-            assertEquals(20, initial.blockDurations.asarMinutes)
-            assertEquals(20, initial.blockDurations.maghribMinutes)
-            assertEquals(20, initial.blockDurations.isyaMinutes)
             assertEquals(0, initial.ihtiyatOffsets.subuhMinutes)
-            assertEquals(0, initial.ihtiyatOffsets.zuhurMinutes)
-            assertEquals(0, initial.ihtiyatOffsets.asarMinutes)
-            assertEquals(0, initial.ihtiyatOffsets.maghribMinutes)
-            assertEquals(0, initial.ihtiyatOffsets.isyaMinutes)
-            assertTrue(initial.whitelistedPackages.isEmpty())
 
             repository.saveLocation(
                 latitude = -6.9175,
@@ -197,24 +223,34 @@ class ShalatGuardCoreTest {
                 locationName = "Kota Bandung, Jawa Barat",
                 updatedAtMillis = 1_750_000_000_000L,
             )
+            repository.setPrayerEnabled(PrayerName.SUBUH, false)
+            repository.setPrayerEnabled(PrayerName.ASAR, false)
             repository.setBlockDuration(PrayerName.MAGHRIB, 25)
             repository.setIhtiyat(PrayerName.SUBUH, 2)
             repository.setIhtiyat(PrayerName.ISYA, -2)
-            repository.addWhitelistedPackage("com.whatsapp")
-            repository.addWhitelistedPackage("com.android.dialer")
-            repository.toggleWhitelistedPackage("com.android.dialer")
 
             val updated = repository.getSettingsSnapshot()
             val savedLocation = requireNotNull(updated.savedLocation)
             assertEquals(-6.9175, savedLocation.latitude, 0.0001)
             assertEquals(107.6191, savedLocation.longitude, 0.0001)
             assertEquals("Kota Bandung, Jawa Barat", savedLocation.locationName)
+            assertFalse(updated.enabledPrayers.subuhEnabled)
+            assertTrue(updated.enabledPrayers.zuhurEnabled)
+            assertFalse(updated.enabledPrayers.asarEnabled)
+            assertTrue(updated.enabledPrayers.maghribEnabled)
+            assertTrue(updated.enabledPrayers.isyaEnabled)
             assertEquals(25, updated.blockDurations.maghribMinutes)
-            assertEquals(20, updated.blockDurations.zuhurMinutes)
             assertEquals(2, updated.ihtiyatOffsets.subuhMinutes)
             assertEquals(-2, updated.ihtiyatOffsets.isyaMinutes)
-            assertTrue("com.whatsapp" in updated.whitelistedPackages)
-            assertFalse("com.android.dialer" in updated.whitelistedPackages)
+
+            // Reset default mengaktifkan kembali semua 5 waktu shalat
+            repository.resetSchedulePreferencesToDefaults()
+            val reset = repository.getSettingsSnapshot()
+            for (prayer in PrayerName.entries) {
+                assertTrue(reset.enabledPrayers.isEnabled(prayer))
+                assertEquals(20, reset.blockDurations.durationFor(prayer))
+                assertEquals(0, reset.ihtiyatOffsets.offsetFor(prayer))
+            }
         } finally {
             dataStoreScope.cancel()
         }
@@ -273,87 +309,126 @@ class ShalatGuardCoreTest {
     }
 
     @Test
-    fun whitelistModeBlocksBrowserAndSettingsWhileExemptingEssentialPackages() {
-        val ownPkg = "com.aistudio.shalatguard.k9m4vx"
-        val userWhitelist = setOf("com.whatsapp")
-        val essentialSystem = setOf(
-            com.example.service.ShalatBlockAccessibilityService.SYSTEM_UI_PACKAGE,
-            "com.google.android.apps.nexuslauncher",
-            "com.google.android.dialer",
-        )
-
+    fun fullScreenTotalLockOnlyUnlocksOnBlockEndEmergencyPauseOrPhoneCall() {
+        // Kunci tampil selama masa blokir aktif, tidak dalam jeda darurat, dan tidak ada panggilan
         assertTrue(
-            com.example.service.ShalatBlockAccessibilityService.isPackageExemptFromBlocking(
-                packageName = ownPkg,
-                ownPackageName = ownPkg,
-                userWhitelist = userWhitelist,
-                essentialSystemPackages = essentialSystem,
-            )
-        )
-        assertTrue(
-            com.example.service.ShalatBlockAccessibilityService.isPackageExemptFromBlocking(
-                packageName = "com.whatsapp",
-                ownPackageName = ownPkg,
-                userWhitelist = userWhitelist,
-                essentialSystemPackages = essentialSystem,
-            )
-        )
-        assertTrue(
-            com.example.service.ShalatBlockAccessibilityService.isPackageExemptFromBlocking(
-                packageName = "com.android.systemui",
-                ownPackageName = ownPkg,
-                userWhitelist = userWhitelist,
-                essentialSystemPackages = essentialSystem,
-            )
-        )
-        assertTrue(
-            com.example.service.ShalatBlockAccessibilityService.isPackageExemptFromBlocking(
-                packageName = "com.google.android.dialer",
-                ownPackageName = ownPkg,
-                userWhitelist = userWhitelist,
-                essentialSystemPackages = essentialSystem,
+            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+                isWithinEnabledBlockWindow = true,
+                isInEmergencyPause = false,
+                isPhoneCallActive = false,
             )
         )
 
-        // Browser dan Settings WAJIB diblokir kecuali ditambahkan user ke whitelist
+        // Kondisi tutup 1: Masa blokir habis atau waktu shalat dinonaktifkan
         assertFalse(
-            com.example.service.ShalatBlockAccessibilityService.isPackageExemptFromBlocking(
-                packageName = "com.android.chrome",
-                ownPackageName = ownPkg,
-                userWhitelist = userWhitelist,
-                essentialSystemPackages = essentialSystem,
+            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+                isWithinEnabledBlockWindow = false,
+                isInEmergencyPause = false,
+                isPhoneCallActive = false,
             )
         )
+
+        // Kondisi tutup 2: Jeda Akses Darurat 5 menit aktif
         assertFalse(
-            com.example.service.ShalatBlockAccessibilityService.isPackageExemptFromBlocking(
-                packageName = "com.android.settings",
-                ownPackageName = ownPkg,
-                userWhitelist = userWhitelist,
-                essentialSystemPackages = essentialSystem,
+            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+                isWithinEnabledBlockWindow = true,
+                isInEmergencyPause = true,
+                isPhoneCallActive = false,
             )
         )
+
+        // Kondisi tutup 3: Ada panggilan telepon masuk / aktif
         assertFalse(
-            com.example.service.ShalatBlockAccessibilityService.isPackageExemptFromBlocking(
-                packageName = "com.instagram.android",
-                ownPackageName = ownPkg,
-                userWhitelist = userWhitelist,
-                essentialSystemPackages = essentialSystem,
+            ShalatBlockAccessibilityService.shouldLockOverlayBeVisible(
+                isWithinEnabledBlockWindow = true,
+                isInEmergencyPause = false,
+                isPhoneCallActive = true,
             )
         )
+
+        // Deteksi status panggilan telepon via TelephonyManager & AudioManager
+        assertTrue(ShalatBlockAccessibilityService.isCallTelephonyState(TelephonyManager.CALL_STATE_RINGING))
+        assertTrue(ShalatBlockAccessibilityService.isCallTelephonyState(TelephonyManager.CALL_STATE_OFFHOOK))
+        assertFalse(ShalatBlockAccessibilityService.isCallTelephonyState(TelephonyManager.CALL_STATE_IDLE))
+
+        assertTrue(ShalatBlockAccessibilityService.isCallAudioMode(AudioManager.MODE_RINGTONE))
+        assertTrue(ShalatBlockAccessibilityService.isCallAudioMode(AudioManager.MODE_IN_CALL))
+        assertFalse(ShalatBlockAccessibilityService.isCallAudioMode(AudioManager.MODE_NORMAL))
     }
 
     @Test
     fun overlayFormattingHelpersFormatCountdownAndCharCounter() {
-        assertEquals("05:00", com.example.overlay.BlockOverlayManager.formatRemainingDuration(300_000L))
-        assertEquals("01:05:00", com.example.overlay.BlockOverlayManager.formatRemainingDuration(3_900_000L))
-        assertEquals("00:00", com.example.overlay.BlockOverlayManager.formatRemainingDuration(0L))
+        assertEquals("05:00", BlockOverlayManager.formatRemainingDuration(300_000L))
+        assertEquals("01:05:00", BlockOverlayManager.formatRemainingDuration(3_900_000L))
+        assertEquals("00:00", BlockOverlayManager.formatRemainingDuration(0L))
         assertEquals(
             "15 / 40 karakter (kurang 25 karakter lagi)",
-            com.example.overlay.BlockOverlayManager.formatCharCounter(15),
+            BlockOverlayManager.formatCharCounter(15),
         )
         assertEquals(
             "40 / 40 karakter terpenuhi",
-            com.example.overlay.BlockOverlayManager.formatCharCounter(40),
+            BlockOverlayManager.formatCharCounter(40),
         )
+    }
+
+    @Test
+    fun updateCheckerComparesSemanticVersionsAndParsesGitHubReleaseAccurately() {
+        assertTrue(com.example.update.UpdateChecker.isNewerVersion("v1.2.1", "1.2.0"))
+        assertTrue(com.example.update.UpdateChecker.isNewerVersion("v1.10.0", "1.2.0"))
+        assertTrue(com.example.update.UpdateChecker.isNewerVersion("2.0.0", "1.9.9"))
+        assertFalse(com.example.update.UpdateChecker.isNewerVersion("v1.2.0", "1.2.0"))
+        assertFalse(com.example.update.UpdateChecker.isNewerVersion("v1.1.9", "1.2.0"))
+
+        val releaseJson = """
+            {
+              "tag_name": "v1.3.0",
+              "name": "ShalatGuard v1.3.0",
+              "body": "Peningkatan stabilitas penguncian layar.",
+              "draft": false,
+              "html_url": "https://github.com/kubukubukuku-max/adzan-blocking-app/releases/tag/v1.3.0",
+              "assets": [
+                {
+                  "name": "app-debug.apk",
+                  "size": 8500000,
+                  "browser_download_url": "https://github.com/kubukubukuku-max/adzan-blocking-app/releases/download/v1.3.0/app-debug.apk"
+                },
+                {
+                  "name": "ShalatGuard-v1.3.0-release.apk",
+                  "size": 7200000,
+                  "browser_download_url": "https://github.com/kubukubukuku-max/adzan-blocking-app/releases/download/v1.3.0/ShalatGuard-v1.3.0-release.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = com.example.update.UpdateChecker.parseLatestReleaseJson(
+            jsonBody = releaseJson,
+            currentVersionName = "1.2.0",
+        )
+        assertNotNull(parsed)
+        assertEquals("v1.3.0", parsed?.tagName)
+        assertEquals("1.3.0", parsed?.normalizedVersion)
+        assertEquals("ShalatGuard-v1.3.0-release.apk", parsed?.apkFileName)
+        assertEquals(7200000L, parsed?.apkSizeBytes)
+
+        // Jika sudah pada versi yang sama atau lebih baru -> mengembalikan null diam-diam
+        assertNull(
+            com.example.update.UpdateChecker.parseLatestReleaseJson(
+                jsonBody = releaseJson,
+                currentVersionName = "1.3.0",
+            )
+        )
+        assertNull(
+            com.example.update.UpdateChecker.parseLatestReleaseJson(
+                jsonBody = "invalid json",
+                currentVersionName = "1.2.0",
+            )
+        )
+
+        assertEquals(0, com.example.update.ApkDownloader.computeProgressPercent(0L, 1000L))
+        assertEquals(50, com.example.update.ApkDownloader.computeProgressPercent(500L, 1000L))
+        assertEquals(100, com.example.update.ApkDownloader.computeProgressPercent(1200L, 1000L))
+        assertEquals(0, com.example.update.ApkDownloader.computeProgressPercent(500L, -1L))
+        assertEquals("1.0 MB", com.example.update.ApkDownloader.formatByteSize(1024L * 1024L))
     }
 }

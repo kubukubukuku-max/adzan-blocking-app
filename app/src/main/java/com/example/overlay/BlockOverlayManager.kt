@@ -8,6 +8,7 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputFilter
@@ -22,6 +23,8 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -59,7 +62,9 @@ class BlockOverlayManager(
     private var mainPanelContainer: LinearLayout? = null
     private var emergencyPanelContainer: LinearLayout? = null
 
+    private var badgeView: TextView? = null
     private var prayerTitleText: TextView? = null
+    private var reminderSubtitleText: TextView? = null
     private var countdownValueText: TextView? = null
     private var reasonInput: NoPasteEditText? = null
     private var pasteWarningText: TextView? = null
@@ -68,57 +73,87 @@ class BlockOverlayManager(
 
     private var activePrayer: PrayerName? = null
     private var blockEndEpochMillis: Long = 0L
+    private var isTestPreviewMode: Boolean = false
     private var isEmergencyPanelVisible: Boolean = false
     private var emergencyCountdownRemainingSeconds: Int = EMERGENCY_COUNTDOWN_SECONDS
-    private var lastAppliedDarkMode: Boolean? = null
+    private var lastShownElapsedRealtime: Long = 0L
 
-    private var onCloseAppCallback: (() -> Unit)? = null
     private var onEmergencyGrantedCallback: ((String) -> Unit)? = null
     private var onBlockExpiredCallback: (() -> Unit)? = null
+    private var onTestDismissedCallback: (() -> Unit)? = null
 
-    val isShowing: Boolean
-        get() = rootView != null
+    var isShowing: Boolean = false
+        private set
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(appContext)
 
-    fun show(
+    fun isWithinHideCooldown(
+        nowElapsedRealtime: Long = SystemClock.elapsedRealtime(),
+    ): Boolean = isShowing && (nowElapsedRealtime - lastShownElapsedRealtime) < HIDE_COOLDOWN_MILLIS
+
+    /**
+     * Menampilkan layar kunci total penuh (menutupi seluruh layar termasuk status bar & navigation bar)
+     * secara idempotent.
+     *
+     * Jika [isShowing] sudah true dan view masih terpasang di window (`isAttachedToWindow`),
+     * tidak pernah menghapus atau menambah ulang view ke [WindowManager] — cukup memperbarui
+     * teks dan hitung mundur secara in-place sehingga 100% bebas kedap-kedip.
+     */
+    fun showOverlay(
         prayer: PrayerName,
         blockEndEpochMillis: Long,
-        onCloseApp: () -> Unit,
         onEmergencyGranted: (reason: String) -> Unit,
         onBlockExpired: () -> Unit,
+        isTestPreview: Boolean = false,
+        onTestDismissed: (() -> Unit)? = null,
     ) {
         if (!canDrawOverlays()) return
 
         this.activePrayer = prayer
         this.blockEndEpochMillis = blockEndEpochMillis
-        this.onCloseAppCallback = onCloseApp
+        this.isTestPreviewMode = isTestPreview
         this.onEmergencyGrantedCallback = onEmergencyGranted
         this.onBlockExpiredCallback = onBlockExpired
+        this.onTestDismissedCallback = onTestDismissed
 
-        val isDark = isSystemInDarkMode()
-        if (rootView != null && lastAppliedDarkMode == isDark) {
+        val existingRoot = rootView
+        if (isShowing && existingRoot != null && existingRoot.isAttachedToWindow) {
+            badgeView?.text = if (isTestPreview) {
+                "MODE TES • KUNCI TOTAL"
+            } else {
+                "SHALATGUARD • MODE KUNCI TOTAL"
+            }
             prayerTitleText?.text = "Waktu ${prayer.displayName}"
+            reminderSubtitleText?.text = buildReminderMessage(prayer)
             updateMainCountdownDisplay()
+            applyImmersiveSystemBars(existingRoot)
             return
         }
 
-        if (rootView != null) {
-            hide()
+        if (existingRoot != null) {
+            removeViewSafely(existingRoot)
+            cleanupState()
         }
 
-        lastAppliedDarkMode = isDark
+        val isDark = isSystemInDarkMode()
         isEmergencyPanelVisible = false
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
         overlayScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
         val palette = if (isDark) OverlayPalette.DARK else OverlayPalette.LIGHT
-        val createdRoot = buildOverlayView(prayer, palette)
+        val createdRoot = buildOverlayView(
+            prayer = prayer,
+            palette = palette,
+            isTestPreview = isTestPreview,
+        )
         rootView = createdRoot
 
-        val params = createWindowLayoutParams()
+        val params = createFullScreenLockParams()
         try {
             windowManager.addView(createdRoot, params)
+            isShowing = true
+            lastShownElapsedRealtime = SystemClock.elapsedRealtime()
+            applyImmersiveSystemBars(createdRoot)
             startBlockCountdown()
         } catch (_: WindowManager.BadTokenException) {
             cleanupState()
@@ -129,19 +164,67 @@ class BlockOverlayManager(
         }
     }
 
-    fun hide() {
+    /**
+     * Alias kompatibel untuk [showOverlay].
+     */
+    fun show(
+        prayer: PrayerName,
+        blockEndEpochMillis: Long,
+        onEmergencyGranted: (reason: String) -> Unit,
+        onBlockExpired: () -> Unit,
+        isTestPreview: Boolean = false,
+        onTestDismissed: (() -> Unit)? = null,
+    ) {
+        showOverlay(
+            prayer = prayer,
+            blockEndEpochMillis = blockEndEpochMillis,
+            onEmergencyGranted = onEmergencyGranted,
+            onBlockExpired = onBlockExpired,
+            isTestPreview = isTestPreview,
+            onTestDismissed = onTestDismissed,
+        )
+    }
+
+    /**
+     * Menutup layar kunci total.
+     * Dalam Mode Kunci Total, fungsi ini hanya dipanggil saat:
+     * 1. Masa blokir berakhir.
+     * 2. Pengguna menyelesaikan alur Akses Darurat.
+     * 3. Ada panggilan telepon masuk/aktif (ditutup sementara lalu muncul kembali setelah telepon selesai).
+     */
+    fun hideOverlay(force: Boolean = true): Boolean {
+        if (!isShowing && rootView == null) {
+            return false
+        }
+        if (!force && isWithinHideCooldown()) {
+            return false
+        }
+
         hideKeyboard()
         val viewToRemove = rootView
         if (viewToRemove != null) {
-            try {
-                windowManager.removeViewImmediate(viewToRemove)
-            } catch (_: IllegalArgumentException) {
-                // View sudah terlepas dari WindowManager.
-            } catch (_: IllegalStateException) {
-                // Window sudah tidak aktif.
-            }
+            removeViewSafely(viewToRemove)
         }
         cleanupState()
+        return true
+    }
+
+    fun hide() {
+        hideOverlay(force = true)
+    }
+
+    private fun removeViewSafely(view: View) {
+        try {
+            if (view.isAttachedToWindow) {
+                windowManager.removeViewImmediate(view)
+            } else {
+                windowManager.removeView(view)
+            }
+        } catch (_: IllegalArgumentException) {
+            // View sudah terlepas dari WindowManager.
+        } catch (_: IllegalStateException) {
+            // Window sudah tidak aktif.
+        }
     }
 
     private fun cleanupState() {
@@ -155,51 +238,96 @@ class BlockOverlayManager(
         rootView = null
         mainPanelContainer = null
         emergencyPanelContainer = null
+        badgeView = null
         prayerTitleText = null
+        reminderSubtitleText = null
         countdownValueText = null
         reasonInput = null
         pasteWarningText = null
         charCounterText = null
         unlockEmergencyButton = null
         isEmergencyPanelVisible = false
+        isTestPreviewMode = false
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
-        lastAppliedDarkMode = null
+        isShowing = false
+        lastShownElapsedRealtime = 0L
     }
 
-    private fun createWindowLayoutParams(): WindowManager.LayoutParams {
+    @Suppress("DEPRECATION")
+    private fun createFullScreenLockParams(): WindowManager.LayoutParams {
         val flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
+            WindowManager.LayoutParams.FLAG_FULLSCREEN
 
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             flags,
-            PixelFormat.TRANSLUCENT,
+            PixelFormat.OPAQUE,
         ).apply {
             gravity = Gravity.CENTER
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyImmersiveSystemBars(targetView: View) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            targetView.windowInsetsController?.let { controller ->
+                controller.hide(
+                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+                )
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            targetView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
         }
     }
 
     private fun buildOverlayView(
         prayer: PrayerName,
         palette: OverlayPalette,
+        isTestPreview: Boolean,
     ): FrameLayout {
         val container = object : FrameLayout(appContext) {
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                applyImmersiveSystemBars(this)
+            }
+
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus) {
+                    applyImmersiveSystemBars(this)
+                }
+            }
+
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                     if (isEmergencyPanelVisible) {
                         closeEmergencyPanel()
-                    } else {
-                        onCloseAppCallback?.invoke()
+                    } else if (isTestPreviewMode) {
+                        val dismissedCallback = onTestDismissedCallback
+                        hideOverlay(force = true)
+                        dismissedCallback?.invoke()
                     }
+                    // Pada Mode Kunci Total asli, tombol Back tidak boleh menutup overlay.
                     return true
                 }
                 return super.dispatchKeyEvent(event)
@@ -217,10 +345,10 @@ class BlockOverlayManager(
         }
 
         val centerHost = FrameLayout(appContext).apply {
-            setPadding(dp(24), dp(48), dp(24), dp(36))
+            setPadding(dp(24), dp(52), dp(24), dp(40))
         }
 
-        val mainPanel = buildMainBlockerPanel(prayer, palette)
+        val mainPanel = buildMainBlockerPanel(prayer, palette, isTestPreview)
         val emergencyPanel = buildEmergencyAccessPanel(palette).apply {
             visibility = View.GONE
         }
@@ -268,6 +396,7 @@ class BlockOverlayManager(
     private fun buildMainBlockerPanel(
         prayer: PrayerName,
         palette: OverlayPalette,
+        isTestPreview: Boolean,
     ): LinearLayout {
         val maxContentWidthPx = minOf(
             appContext.resources.displayMetrics.widthPixels - dp(48),
@@ -277,11 +406,17 @@ class BlockOverlayManager(
         return LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(maxContentWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(
+                maxContentWidthPx,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
 
-            // Badge tenang ShalatGuard
             val badgeText = TextView(appContext).apply {
-                text = "SHALATGUARD • FOKUS IBADAH"
+                text = if (isTestPreview) {
+                    "MODE TES • KUNCI TOTAL"
+                } else {
+                    "SHALATGUARD • MODE KUNCI TOTAL"
+                }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(palette.badgeText)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -289,34 +424,33 @@ class BlockOverlayManager(
                 setPadding(dp(14), dp(7), dp(14), dp(7))
                 background = roundedBackground(palette.badgeSurface, dp(20).toFloat())
             }
-            addView(badgeText, wrapContentParams(bottomMarginDp = 24))
+            badgeView = badgeText
+            addView(badgeText, wrapContentParams(bottomMarginDp = 26))
 
-            // Nama waktu shalat
             val titleView = TextView(appContext).apply {
                 text = "Waktu ${prayer.displayName}"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
                 setTextColor(palette.textPrimary)
                 typeface = Typeface.create("sans-serif", Typeface.BOLD)
                 gravity = Gravity.CENTER
             }
             prayerTitleText = titleView
-            addView(titleView, wrapContentParams(bottomMarginDp = 10))
+            addView(titleView, wrapContentParams(bottomMarginDp = 12))
 
-            // Pesan pengingat singkat & tenang
             val subtitleView = TextView(appContext).apply {
-                text = "Aplikasi di luar Whitelist dijeda sementara agar waktu shalat lebih tenang dan khusyuk."
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                text = buildReminderMessage(prayer)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 setTextColor(palette.textSecondary)
                 gravity = Gravity.CENTER
                 setLineSpacing(dp(4).toFloat(), 1f)
             }
-            addView(subtitleView, matchWidthParams(maxContentWidthPx, bottomMarginDp = 28))
+            reminderSubtitleText = subtitleView
+            addView(subtitleView, matchWidthParams(maxContentWidthPx, bottomMarginDp = 30))
 
-            // Kartu hitung mundur sisa blokir real-time
             val timerCard = LinearLayout(appContext).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(dp(24), dp(22), dp(24), dp(22))
+                setPadding(dp(24), dp(24), dp(24), dp(24))
                 background = roundedBackground(
                     fillColor = palette.cardSurface,
                     radiusPx = dp(24).toFloat(),
@@ -336,56 +470,55 @@ class BlockOverlayManager(
                     text = formatRemainingDuration(
                         (blockEndEpochMillis - System.currentTimeMillis()).coerceAtLeast(0L)
                     )
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 48f)
                     setTextColor(palette.accentPrimary)
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                     fontFeatureSettings = "tnum"
                 }
                 countdownValueText = timerValue
-                addView(timerValue, wrapContentParams(bottomMarginDp = 4))
+                addView(timerValue, wrapContentParams(bottomMarginDp = 6))
 
                 val timerHint = TextView(appContext).apply {
-                    text = "Otomatis terbuka kembali setelah durasi selesai"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    text = "Layar otomatis terbuka kembali setelah durasi selesai"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                     setTextColor(palette.textSecondary)
                     gravity = Gravity.CENTER
                 }
                 addView(timerHint, wrapContentParams(topMarginDp = 4))
             }
-            addView(timerCard, matchWidthParams(maxContentWidthPx, bottomMarginDp = 28))
+            addView(timerCard, matchWidthParams(maxContentWidthPx, bottomMarginDp = 32))
 
-            // Tombol utama: Tutup Aplikasi (kembali ke Home)
-            val closeButton = Button(appContext).apply {
-                text = "Tutup Aplikasi"
-                isAllCaps = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(palette.onAccentPrimary)
-                minHeight = dp(54)
-                minimumHeight = dp(54)
-                background = roundedBackground(palette.accentPrimary, dp(16).toFloat())
-                stateListAnimator = null
-                setOnClickListener {
-                    onCloseAppCallback?.invoke()
-                }
-            }
-            addView(closeButton, matchWidthParams(maxContentWidthPx, bottomMarginDp = 18))
-
-            // Tombol teks kecil di bagian bawah: Akses Darurat
+            // Mode Kunci Total tidak memiliki tombol "Tutup Aplikasi" — hanya tombol kecil Akses Darurat.
             val emergencyLink = TextView(appContext).apply {
                 text = "Akses Darurat"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setTextColor(palette.textMuted)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.CENTER
                 minHeight = dp(48)
-                minWidth = dp(120)
-                setPadding(dp(16), dp(12), dp(16), dp(12))
+                minWidth = dp(140)
+                setPadding(dp(20), dp(12), dp(20), dp(12))
+                background = roundedBackground(
+                    fillColor = Color.TRANSPARENT,
+                    radiusPx = dp(14).toFloat(),
+                    strokeColor = palette.cardBorder,
+                    strokeWidthPx = dp(1),
+                )
                 setOnClickListener {
                     openEmergencyPanel(palette)
                 }
             }
             addView(emergencyLink, wrapContentParams(topMarginDp = 4))
+
+            if (isTestPreview) {
+                val previewHint = TextView(appContext).apply {
+                    text = "Mode Tes • Tekan tombol Kembali (Back) atau selesaikan Akses Darurat untuk keluar"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(palette.textMuted)
+                    gravity = Gravity.CENTER
+                }
+                addView(previewHint, matchWidthParams(maxContentWidthPx, topMarginDp = 20))
+            }
         }
     }
 
@@ -404,7 +537,10 @@ class BlockOverlayManager(
                 strokeColor = palette.cardBorder,
                 strokeWidthPx = dp(1),
             )
-            layoutParams = LinearLayout.LayoutParams(maxContentWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(
+                maxContentWidthPx,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
 
             val title = TextView(appContext).apply {
                 text = "Akses Darurat (5 Menit)"
@@ -483,7 +619,7 @@ class BlockOverlayManager(
                         emergencyCountdownRemainingSeconds == 0
                     ) {
                         val callback = onEmergencyGrantedCallback
-                        hide()
+                        hideOverlay(force = true)
                         callback?.invoke(reason)
                     }
                 }
@@ -550,6 +686,7 @@ class BlockOverlayManager(
 
         emergencyPanelContainer?.visibility = View.GONE
         mainPanelContainer?.visibility = View.VISIBLE
+        rootView?.let { applyImmersiveSystemBars(it) }
     }
 
     private fun handleEmergencyReasonChanged(trimmedLength: Int, palette: OverlayPalette) {
@@ -613,7 +750,7 @@ class BlockOverlayManager(
                 if (remaining <= 0L) {
                     countdownValueText?.text = "00:00"
                     val expiredCallback = onBlockExpiredCallback
-                    hide()
+                    hideOverlay(force = true)
                     expiredCallback?.invoke()
                     break
                 }
@@ -627,6 +764,9 @@ class BlockOverlayManager(
         val remaining = (blockEndEpochMillis - System.currentTimeMillis()).coerceAtLeast(0L)
         countdownValueText?.text = formatRemainingDuration(remaining)
     }
+
+    private fun buildReminderMessage(prayer: PrayerName): String =
+        "Hentikan aktivitas sejenak. Mari tunaikan shalat ${prayer.displayName} dengan tenang dan khusyuk."
 
     private fun applyEmergencyButtonStyle(
         button: Button,
@@ -689,11 +829,13 @@ class BlockOverlayManager(
 
     private fun matchWidthParams(
         widthPx: Int,
+        topMarginDp: Int = 0,
         bottomMarginDp: Int = 0,
     ): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
         widthPx,
         ViewGroup.LayoutParams.WRAP_CONTENT,
     ).apply {
+        topMargin = dp(topMarginDp)
         bottomMargin = dp(bottomMarginDp)
     }
 
@@ -721,7 +863,6 @@ class BlockOverlayManager(
         val badgeSurface: Int,
         val badgeText: Int,
         val accentPrimary: Int,
-        val onAccentPrimary: Int,
         val emergencyActive: Int,
         val onEmergencyActive: Int,
         val disabledSurface: Int,
@@ -740,14 +881,13 @@ class BlockOverlayManager(
                 badgeSurface = Color.parseColor("#D8F1E5"),
                 badgeText = Color.parseColor("#0A4F3A"),
                 accentPrimary = Color.parseColor("#0A4F3A"),
-                onAccentPrimary = Color.parseColor("#FFFFFF"),
                 emergencyActive = Color.parseColor("#9A6B11"),
                 onEmergencyActive = Color.parseColor("#FFFFFF"),
                 disabledSurface = Color.parseColor("#E1E7E3"),
                 disabledText = Color.parseColor("#7D8A83"),
                 textPrimary = Color.parseColor("#141E1A"),
                 textSecondary = Color.parseColor("#4C5D55"),
-                textMuted = Color.parseColor("#718078"),
+                textMuted = Color.parseColor("#6B7B73"),
                 warningText = Color.parseColor("#B3261E"),
             )
 
@@ -759,14 +899,13 @@ class BlockOverlayManager(
                 badgeSurface = Color.parseColor("#173B2E"),
                 badgeText = Color.parseColor("#8AD8B9"),
                 accentPrimary = Color.parseColor("#74CBA8"),
-                onAccentPrimary = Color.parseColor("#03291C"),
                 emergencyActive = Color.parseColor("#E6B84C"),
                 onEmergencyActive = Color.parseColor("#2E2000"),
                 disabledSurface = Color.parseColor("#22322B"),
                 disabledText = Color.parseColor("#6E8278"),
                 textPrimary = Color.parseColor("#EDF3EF"),
                 textSecondary = Color.parseColor("#A5B8AE"),
-                textMuted = Color.parseColor("#7D9187"),
+                textMuted = Color.parseColor("#8A9D93"),
                 warningText = Color.parseColor("#F2B8B5"),
             )
         }
@@ -881,6 +1020,7 @@ class BlockOverlayManager(
     companion object {
         const val MIN_EMERGENCY_REASON_LENGTH = 40
         const val EMERGENCY_COUNTDOWN_SECONDS = 15
+        const val HIDE_COOLDOWN_MILLIS = 1_000L
         private const val MAX_CONTENT_WIDTH_DP = 440
         private const val MAX_SINGLE_KEYSTROKE_BURST = 12
 

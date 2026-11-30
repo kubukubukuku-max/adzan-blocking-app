@@ -116,6 +116,12 @@ fun ShalatGuardApp(
         viewModel.refreshPermissions()
     }
 
+    val phoneStatePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        viewModel.resyncScheduleOnResume()
+    }
+
     // Periksa ulang seluruh izin & sinkronkan alarm setiap kali aplikasi kembali dibuka (ON_RESUME).
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -160,6 +166,10 @@ fun ShalatGuardApp(
         } else {
             PermissionNavigationHelper.openNotificationSettings(context)
         }
+    }
+
+    val requestPhoneStatePermission: () -> Unit = {
+        phoneStatePermissionLauncher.launch(Manifest.permission.READ_PHONE_STATE)
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -258,8 +268,27 @@ fun ShalatGuardApp(
                                     PermissionNavigationHelper.openExactAlarmSettings(context)
                                 },
                                 onRequestNotificationPermission = requestNotificationPermission,
+                                onRequestPhoneStatePermission = requestPhoneStatePermission,
+                                onTogglePrayerEnabled = { prayer, enabled ->
+                                    viewModel.setPrayerEnabled(prayer, enabled)
+                                },
                                 onTestBlockOverlayClick = {
                                     viewModel.triggerTestBlockOverlay()
+                                },
+                                onStartUpdateDownload = {
+                                    viewModel.startInAppUpdateDownload()
+                                },
+                                onCancelUpdateDownload = {
+                                    viewModel.cancelInAppUpdateDownload()
+                                },
+                                onOpenInstallPermissionForUpdate = {
+                                    viewModel.openUnknownAppSourcesForUpdate()
+                                },
+                                onLaunchUpdateInstaller = {
+                                    viewModel.triggerDownloadedApkInstall()
+                                },
+                                onDismissUpdateDialog = {
+                                    viewModel.dismissUpdateDialog()
                                 },
                             )
                         }
@@ -267,6 +296,9 @@ fun ShalatGuardApp(
                         ShalatGuardTab.SETTINGS -> {
                             SettingsScreen(
                                 uiState = uiState,
+                                onTogglePrayerEnabled = { prayer, enabled ->
+                                    viewModel.setPrayerEnabled(prayer, enabled)
+                                },
                                 onDurationChange = { prayer, minutes ->
                                     viewModel.updateBlockDuration(prayer, minutes)
                                 },
@@ -278,12 +310,6 @@ fun ShalatGuardApp(
                                 },
                                 onResetScheduleDefaults = {
                                     viewModel.resetSchedulePreferences()
-                                },
-                                onOpenWhitelistPicker = {
-                                    viewModel.loadInstalledAppsIfNeeded()
-                                },
-                                onToggleWhitelistedPackage = { pkg ->
-                                    viewModel.toggleWhitelistedPackage(pkg)
                                 },
                             )
                         }

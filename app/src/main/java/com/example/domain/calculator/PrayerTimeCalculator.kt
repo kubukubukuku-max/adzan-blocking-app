@@ -8,6 +8,7 @@ import com.batoulapps.adhan.PrayerTimes
 import com.batoulapps.adhan.data.DateComponents
 import com.example.data.repository.AppSettings
 import com.example.data.repository.PrayerDurationConfig
+import com.example.data.repository.PrayerEnabledConfig
 import com.example.data.repository.PrayerIhtiyatConfig
 import com.example.data.repository.PrayerName
 import java.time.Instant
@@ -57,13 +58,6 @@ data class DailyPrayerSchedule(
 
 class PrayerTimeCalculator {
 
-    /**
-     * Membuat parameter perhitungan standar Kementerian Agama RI:
-     * - Sudut Subuh (Fajr): 20.0 derajat
-     * - Sudut Isya (Isha): 18.0 derajat
-     * - Mazhab Asar: Syafi'i (Madhab.SHAFI)
-     * - Koreksi manual (ihtiyat) dalam menit (negatif atau positif) per waktu shalat.
-     */
     fun createKemenagParameters(
         ihtiyat: PrayerIhtiyatConfig = PrayerIhtiyatConfig(),
     ): CalculationParameters = CalculationMethod.OTHER.getParameters().apply {
@@ -77,13 +71,6 @@ class PrayerTimeCalculator {
         adjustments.isha = ihtiyat.isyaMinutes
     }
 
-    /**
-     * Menghitung 5 waktu shalat wajib secara offline lengkap dengan:
-     * 1. Waktu shalat astronomis mentah (sebelum ihtiyat).
-     * 2. Waktu shalat terkoreksi setelah penerapan ihtiyat per waktu shalat.
-     * 3. Waktu mulai blokir tepat 1 menit sebelum waktu shalat terkoreksi.
-     * 4. Waktu selesai blokir berdasarkan durasi blokir masing-masing waktu shalat.
-     */
     fun calculateDailySchedule(
         latitude: Double,
         longitude: Double,
@@ -156,10 +143,6 @@ class PrayerTimeCalculator {
         )
     }
 
-    /**
-     * Menghitung jadwal harian langsung dari snapshot [AppSettings] yang tersimpan di DataStore.
-     * Mengembalikan null jika koordinat lokasi belum pernah disimpan.
-     */
     fun calculateDailySchedule(
         settings: AppSettings,
         date: LocalDate = LocalDate.now(),
@@ -177,8 +160,8 @@ class PrayerTimeCalculator {
     }
 
     /**
-     * Memeriksa apakah waktu [now] saat ini berada dalam rentang blokir aktif.
-     * Memeriksa kemarin, hari ini, dan besok untuk menangani perbatasan tengah malam.
+     * Memeriksa apakah waktu [now] berada dalam rentang blokir aktif untuk waktu shalat
+     * yang diaktifkan ([enabledPrayers]).
      */
     fun findActiveBlockWindow(
         now: ZonedDateTime,
@@ -186,7 +169,10 @@ class PrayerTimeCalculator {
         longitude: Double,
         ihtiyat: PrayerIhtiyatConfig = PrayerIhtiyatConfig(),
         durations: PrayerDurationConfig = PrayerDurationConfig(),
+        enabledPrayers: PrayerEnabledConfig = PrayerEnabledConfig(),
     ): PrayerBlockWindow? {
+        if (!enabledPrayers.hasAnyEnabled()) return null
+
         val zoneId = now.zone
         val today = now.toLocalDate()
         val candidateDates = listOf(today.minusDays(1), today, today.plusDays(1))
@@ -203,20 +189,24 @@ class PrayerTimeCalculator {
                     durations = durations,
                 ).windows.asSequence()
             }
+            .filter { window -> enabledPrayers.isEnabled(window.prayer) }
             .firstOrNull { window -> window.isBlockingAt(now) }
     }
 
     /**
-     * Menentukan jadwal blokir berikutnya yang akan datang setelah [now].
-     * Jika seluruh waktu shalat hari ini telah lewat, otomatis mengambil Subuh esok hari.
+     * Menentukan jadwal blokir berikutnya yang AKTIF ([enabledPrayers]) setelah [now].
+     * Mengembalikan null apabila kelima waktu shalat dinonaktifkan.
      */
-    fun findNextBlockWindow(
+    fun findNextEnabledBlockWindow(
         now: ZonedDateTime,
         latitude: Double,
         longitude: Double,
         ihtiyat: PrayerIhtiyatConfig = PrayerIhtiyatConfig(),
         durations: PrayerDurationConfig = PrayerDurationConfig(),
-    ): PrayerBlockWindow {
+        enabledPrayers: PrayerEnabledConfig = PrayerEnabledConfig(),
+    ): PrayerBlockWindow? {
+        if (!enabledPrayers.hasAnyEnabled()) return null
+
         val zoneId = now.zone
         val today = now.toLocalDate()
         val nowInstant = now.toInstant()
@@ -231,7 +221,8 @@ class PrayerTimeCalculator {
         )
 
         val upcomingToday = todaySchedule.windows.firstOrNull { window ->
-            window.blockStartTime.toInstant().isAfter(nowInstant)
+            enabledPrayers.isEnabled(window.prayer) &&
+                window.blockStartTime.toInstant().isAfter(nowInstant)
         }
         if (upcomingToday != null) {
             return upcomingToday
@@ -245,8 +236,27 @@ class PrayerTimeCalculator {
             ihtiyat = ihtiyat,
             durations = durations,
         )
-        return tomorrowSchedule.windowFor(PrayerName.SUBUH)
+        return tomorrowSchedule.windows.firstOrNull { window ->
+            enabledPrayers.isEnabled(window.prayer)
+        }
     }
+
+    fun findNextBlockWindow(
+        now: ZonedDateTime,
+        latitude: Double,
+        longitude: Double,
+        ihtiyat: PrayerIhtiyatConfig = PrayerIhtiyatConfig(),
+        durations: PrayerDurationConfig = PrayerDurationConfig(),
+    ): PrayerBlockWindow = requireNotNull(
+        findNextEnabledBlockWindow(
+            now = now,
+            latitude = latitude,
+            longitude = longitude,
+            ihtiyat = ihtiyat,
+            durations = durations,
+            enabledPrayers = PrayerEnabledConfig(),
+        )
+    )
 
     private fun buildBlockWindow(
         prayer: PrayerName,

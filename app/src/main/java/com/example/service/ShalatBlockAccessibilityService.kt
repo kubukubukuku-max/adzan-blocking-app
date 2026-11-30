@@ -1,20 +1,26 @@
 package com.example.service
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.telecom.TelecomManager
+import android.media.AudioManager
+import android.os.Build
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.view.accessibility.AccessibilityEvent
-import android.view.inputmethod.InputMethodManager
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import com.example.alarm.PrayerAlarmReceiver
 import com.example.alarm.PrayerAlarmScheduler
 import com.example.data.repository.ActiveBlockState
 import com.example.data.repository.AppSettings
 import com.example.data.repository.AppSettingsRepository
+import com.example.data.repository.PrayerName
 import com.example.domain.calculator.PrayerTimeCalculator
 import com.example.overlay.BlockOverlayManager
 import java.time.ZonedDateTime
@@ -25,8 +31,23 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/**
+ * Mesin Kunci Layar Total (Full-Screen Lock) ShalatGuard.
+ *
+ * Prinsip anti-kedap-kedip:
+ * - Begitu masa blokir shalat aktif (1 menit sebelum waktu shalat yang diaktifkan),
+ *   layar overlay penuh langsung ditampilkan di atas SEMUA aplikasi dan Home Screen.
+ * - Event perpindahan aplikasi / Home Screen dari AccessibilityService TIDAK PERNAH
+ *   memanggil `hideOverlay()`.
+ * - Overlay HANYA ditutup apabila salah satu dari 3 kondisi berikut terjadi:
+ *   1. Masa blokir telah selesai (atau waktu shalat dinonaktifkan pengguna).
+ *   2. Pengguna menyelesaikan alur Akses Darurat (jeda 5 menit).
+ *   3. Ada panggilan telepon masuk/aktif (ditutup sementara, lalu otomatis terkunci kembali
+ *      begitu panggilan berakhir jika masa blokir masih berlangsung).
+ */
 class ShalatBlockAccessibilityService : AccessibilityService() {
 
     private lateinit var settingsRepository: AppSettingsRepository
@@ -37,22 +58,36 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var latestSettings: AppSettings = AppSettings()
-    private var currentForegroundPackage: String? = null
-    private var essentialExemptPackages: Set<String> = emptySet()
-    private var imePackages: Set<String> = emptySet()
 
     private var blockEndWatcherJob: Job? = null
     private var emergencyPauseWatcherJob: Job? = null
+    private var legacyCallPollJob: Job? = null
+
     private var isReceiverRegistered: Boolean = false
+    private var isTelephonyRegistered: Boolean = false
+    private var isAudioModeListenerRegistered: Boolean = false
+
+    private var isTelephonyCallActive: Boolean = false
+    private var isAudioCallActive: Boolean = false
+
+    private val isPhoneCallActive: Boolean
+        get() = isTelephonyCallActive || isAudioCallActive
+
+    private var telephonyCallbackApi31: TelephonyCallback? = null
+
+    @Suppress("DEPRECATION")
+    private var legacyPhoneStateListener: PhoneStateListener? = null
+
+    private var audioModeChangedListenerApi31: AudioManager.OnModeChangedListener? = null
 
     private val blockStateBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == PrayerAlarmReceiver.ACTION_BLOCK_STATE_CHANGED) {
                 serviceScope.launch {
                     latestSettings = settingsRepository.getSettingsSnapshot()
-                    refreshSystemExemptions()
+                    ensurePhoneCallMonitorsRegistered()
                     scheduleStateWatchers(latestSettings.activeBlockState)
-                    evaluateAndEnforceBlocking()
+                    evaluateFullScreenLock()
                 }
             }
         }
@@ -64,43 +99,47 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
         alarmScheduler = PrayerAlarmScheduler(applicationContext, settingsRepository, prayerCalculator)
         overlayManager = BlockOverlayManager(applicationContext)
 
-        refreshSystemExemptions()
         registerBlockStateReceiver()
+        ensurePhoneCallMonitorsRegistered()
 
         serviceScope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
                 latestSettings = settings
+                ensurePhoneCallMonitorsRegistered()
                 scheduleStateWatchers(settings.activeBlockState)
-                evaluateAndEnforceBlocking()
+                evaluateFullScreenLock()
             }
         }
 
-        // Pastikan alarm dan status blokir aktif langsung tersinkron saat service aktif.
         serviceScope.launch(Dispatchers.IO) {
             alarmScheduler.scheduleForSavedSettings()
         }
     }
 
+    /**
+     * Mode Kunci Total:
+     * Event aksesibilitas dari perpindahan aplikasi/Home Screen TIDAK PERNAH menutup overlay.
+     * Hanya memastikan layar kunci tetap aktif apabila masa blokir sedang berlangsung dan
+     * tidak ada panggilan telepon atau jeda darurat.
+     */
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             return
         }
+        if (!::overlayManager.isInitialized) return
 
-        val eventPackage = event.packageName?.toString()?.trim()
-        if (eventPackage.isNullOrEmpty()) return
-
-        // Abaikan transisi jendela keyboard (IME) agar tidak menimpa package aplikasi aktif
-        // atau memicu blokir palsu saat mengetik di kolom alasan darurat.
-        if (eventPackage in imePackages) {
+        // Jika overlay sudah tampil, jangan sentuh WindowManager sama sekali (100% bebas kedap-kedip).
+        if (overlayManager.isShowing) {
             return
         }
 
-        currentForegroundPackage = eventPackage
-        evaluateAndEnforceBlocking()
+        // Jika overlay belum tampil (misalnya baru kembali dari panggilan telepon atau layar baru nyala),
+        // cek apakah masa blokir shalat sedang aktif dan kunci layar segera.
+        evaluateFullScreenLock()
     }
 
     override fun onInterrupt() {
-        overlayManager.hide()
+        forceDismissOverlay()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -113,63 +152,63 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    private fun evaluateAndEnforceBlocking() {
+    /**
+     * Mengevaluasi 3 kondisi tunggal Mode Kunci Total:
+     * - Kunci tampil jika: dalam jendela blokir waktu shalat yang aktif
+     *   DAN bukan dalam jeda darurat DAN tidak sedang ada panggilan telepon masuk/aktif.
+     * - Tutup overlay hanya jika salah satu dari 3 kondisi penghentian terpenuhi.
+     */
+    private fun evaluateFullScreenLock() {
+        if (!::overlayManager.isInitialized) return
+
+        refreshInstantAudioCallState()
+
         val nowMillis = System.currentTimeMillis()
         val effectiveState = resolveEffectiveBlockState(nowMillis)
+        val isWithinEnabledWindow = effectiveState != null
+        val isInEmergencyPause = effectiveState?.isInEmergencyPauseAt(nowMillis) == true
 
-        // Jika masa blokir telah selesai, bersihkan status dan tutup overlay.
-        if (effectiveState == null) {
-            if (latestSettings.activeBlockState.isBlockingActive &&
-                latestSettings.activeBlockState.blockEndEpochMillis <= nowMillis
-            ) {
+        if (!isWithinEnabledWindow &&
+            latestSettings.activeBlockState.isBlockingActive
+        ) {
+            val storedPrayer = latestSettings.activeBlockState.activePrayer
+            val expired = latestSettings.activeBlockState.blockEndEpochMillis <= nowMillis
+            val disabledByUser = storedPrayer != null && !latestSettings.enabledPrayers.isEnabled(storedPrayer)
+            if (expired || disabledByUser) {
                 serviceScope.launch(Dispatchers.IO) {
-                    settingsRepository.endActiveBlock(latestSettings.activeBlockState.activePrayer)
+                    settingsRepository.endActiveBlock(storedPrayer)
                 }
             }
-            if (overlayManager.isShowing) {
-                overlayManager.hide()
-            }
-            return
         }
 
-        // Jika pengguna sedang berada dalam jeda darurat 5 menit, jangan tampilkan overlay.
-        if (effectiveState.isInEmergencyPauseAt(nowMillis)) {
-            if (overlayManager.isShowing) {
-                overlayManager.hide()
-            }
-            return
-        }
+        // Aktifkan pemantau audio fallback (API 29-30) hanya selama masa blokir berlangsung.
+        updateLegacyCallWatcher(shouldWatch = isWithinEnabledWindow && !isInEmergencyPause)
 
-        val foregroundPkg = currentForegroundPackage
-        if (foregroundPkg == null) {
-            if (overlayManager.isShowing) {
-                overlayManager.hide()
-            }
-            return
-        }
-
-        val isAllowed = isPackageExemptFromBlocking(
-            packageName = foregroundPkg,
-            ownPackageName = applicationContext.packageName,
-            userWhitelist = latestSettings.whitelistedPackages,
-            essentialSystemPackages = essentialExemptPackages,
+        val shouldShow = shouldLockOverlayBeVisible(
+            isWithinEnabledBlockWindow = isWithinEnabledWindow,
+            isInEmergencyPause = isInEmergencyPause,
+            isPhoneCallActive = isPhoneCallActive,
         )
 
-        if (isAllowed) {
-            if (overlayManager.isShowing) {
-                overlayManager.hide()
-            }
+        if (!shouldShow) {
+            forceDismissOverlay()
             return
         }
 
-        val activePrayer = effectiveState.activePrayer ?: return
-        overlayManager.show(
-            prayer = activePrayer,
+        val activePrayer = effectiveState?.activePrayer ?: return
+        showFullScreenLockIdempotent(
+            activePrayer = activePrayer,
             blockEndEpochMillis = effectiveState.blockEndEpochMillis,
-            onCloseApp = {
-                overlayManager.hide()
-                performGlobalAction(GLOBAL_ACTION_HOME)
-            },
+        )
+    }
+
+    private fun showFullScreenLockIdempotent(
+        activePrayer: PrayerName,
+        blockEndEpochMillis: Long,
+    ) {
+        overlayManager.showOverlay(
+            prayer = activePrayer,
+            blockEndEpochMillis = blockEndEpochMillis,
             onEmergencyGranted = { reason ->
                 handleEmergencyAccessGranted(reason)
             },
@@ -177,19 +216,30 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
                 serviceScope.launch(Dispatchers.IO) {
                     settingsRepository.endActiveBlock(activePrayer)
                 }
-                overlayManager.hide()
+                forceDismissOverlay()
             },
+            isTestPreview = false,
+            onTestDismissed = null,
         )
     }
 
+    private fun forceDismissOverlay() {
+        if (::overlayManager.isInitialized && overlayManager.isShowing) {
+            overlayManager.hideOverlay(force = true)
+        }
+    }
+
     private fun resolveEffectiveBlockState(nowMillis: Long): ActiveBlockState? {
+        val enabledPrayers = latestSettings.enabledPrayers
         val storedState = latestSettings.activeBlockState
+
         if (storedState.isWithinBlockWindowAt(nowMillis)) {
-            return storedState
+            val storedPrayer = storedState.activePrayer
+            if (storedPrayer != null && enabledPrayers.isEnabled(storedPrayer)) {
+                return storedState
+            }
         }
 
-        // Fallback offline real-time: bila alarm sempat tertunda oleh sistem OEM,
-        // tetap cek jadwal shalat aktif berdasarkan koordinat DataStore.
         val location = latestSettings.savedLocation ?: return null
         val liveWindow = prayerCalculator.findActiveBlockWindow(
             now = ZonedDateTime.now(),
@@ -197,6 +247,7 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
             longitude = location.longitude,
             ihtiyat = latestSettings.ihtiyatOffsets,
             durations = latestSettings.blockDurations,
+            enabledPrayers = enabledPrayers,
         ) ?: return null
 
         val syncedState = ActiveBlockState(
@@ -220,7 +271,7 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
     }
 
     private fun handleEmergencyAccessGranted(reason: String) {
-        overlayManager.hide()
+        forceDismissOverlay()
         serviceScope.launch(Dispatchers.IO) {
             val pauseUntilMillis = settingsRepository.activateEmergencyPause(
                 reason = reason,
@@ -244,7 +295,7 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
                 if (latest.isBlockingActive && latest.blockEndEpochMillis <= System.currentTimeMillis()) {
                     settingsRepository.endActiveBlock(latest.activePrayer)
                 }
-                evaluateAndEnforceBlocking()
+                evaluateFullScreenLock()
             }
         }
 
@@ -254,76 +305,162 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
                 delay(remainingPauseMillis + WATCHER_BUFFER_MILLIS)
                 settingsRepository.clearEmergencyPause()
                 latestSettings = settingsRepository.getSettingsSnapshot()
-                evaluateAndEnforceBlocking()
+                evaluateFullScreenLock()
             }
         }
     }
 
-    private fun refreshSystemExemptions() {
-        val exempt = mutableSetOf<String>()
-        exempt.add(SYSTEM_UI_PACKAGE)
-        exempt.addAll(detectHomeLauncherPackages())
-        exempt.addAll(detectDialerAndCallPackages())
-        essentialExemptPackages = exempt.toSet()
-        imePackages = detectInputMethodPackages()
+    private fun ensurePhoneCallMonitorsRegistered() {
+        registerAudioModeMonitorIfNeeded()
+        registerTelephonyCallMonitorIfPermitted()
     }
 
-    private fun detectHomeLauncherPackages(): Set<String> {
-        val result = mutableSetOf<String>()
-        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_HOME)
-        }
+    private fun registerAudioModeMonitorIfNeeded() {
+        refreshInstantAudioCallState()
+        if (isAudioModeListenerRegistered) return
 
-        val defaultHome = packageManager.resolveActivity(
-            homeIntent,
-            PackageManager.MATCH_DEFAULT_ONLY,
-        )?.activityInfo?.packageName
-        if (!defaultHome.isNullOrBlank()) {
-            result.add(defaultHome)
-        }
-
-        val allHomes = packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_ALL)
-        for (resolveInfo in allHomes) {
-            val pkg = resolveInfo.activityInfo?.packageName
-            if (!pkg.isNullOrBlank() && pkg != "android") {
-                result.add(pkg)
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val listener = AudioManager.OnModeChangedListener { mode ->
+                val callActiveNow = isCallAudioMode(mode)
+                if (callActiveNow != isAudioCallActive) {
+                    isAudioCallActive = callActiveNow
+                    evaluateFullScreenLock()
+                }
+            }
+            try {
+                audioManager.addOnModeChangedListener(mainExecutor, listener)
+                audioModeChangedListenerApi31 = listener
+                isAudioModeListenerRegistered = true
+            } catch (_: Exception) {
+                isAudioModeListenerRegistered = false
             }
         }
-        return result
     }
 
-    private fun detectDialerAndCallPackages(): Set<String> {
-        val result = mutableSetOf(
-            "com.android.server.telecom",
-            "com.android.incallui",
-            "com.samsung.android.incallui",
-        )
+    private fun refreshInstantAudioCallState() {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        isAudioCallActive = isCallAudioMode(audioManager.mode)
+    }
 
-        val telecomManager = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
-        telecomManager?.defaultDialerPackage?.takeIf { it.isNotBlank() }?.let { result.add(it) }
-        telecomManager?.systemDialerPackage?.takeIf { it.isNotBlank() }?.let { result.add(it) }
-
-        val dialIntent = Intent(Intent.ACTION_DIAL)
-        val dialResolveInfos = packageManager.queryIntentActivities(
-            dialIntent,
-            PackageManager.MATCH_DEFAULT_ONLY,
-        )
-        for (info in dialResolveInfos) {
-            val pkg = info.activityInfo?.packageName
-            if (!pkg.isNullOrBlank()) {
-                result.add(pkg)
+    private fun updateLegacyCallWatcher(shouldWatch: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return
+        }
+        if (!shouldWatch) {
+            legacyCallPollJob?.cancel()
+            legacyCallPollJob = null
+            return
+        }
+        if (legacyCallPollJob?.isActive == true) {
+            return
+        }
+        legacyCallPollJob = serviceScope.launch {
+            while (isActive) {
+                delay(LEGACY_CALL_POLL_INTERVAL_MILLIS)
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val audioCallNow = audioManager != null && isCallAudioMode(audioManager.mode)
+                if (audioCallNow != isAudioCallActive) {
+                    isAudioCallActive = audioCallNow
+                    evaluateFullScreenLock()
+                }
             }
         }
-        return result
     }
 
-    private fun detectInputMethodPackages(): Set<String> {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            ?: return emptySet()
-        return imm.enabledInputMethodList
-            .mapNotNull { it.packageName }
-            .filter { it.isNotBlank() }
-            .toSet()
+    private fun registerTelephonyCallMonitorIfPermitted() {
+        if (isTelephonyRegistered) return
+
+        val hasPhoneStatePermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_PHONE_STATE,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhoneStatePermission) return
+
+        val telephonyManager = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                registerTelephonyCallbackApi31(telephonyManager)
+            } else {
+                registerLegacyPhoneStateListener(telephonyManager)
+            }
+            isTelephonyRegistered = true
+        } catch (_: SecurityException) {
+            isTelephonyRegistered = false
+        } catch (_: IllegalStateException) {
+            isTelephonyRegistered = false
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun registerTelephonyCallbackApi31(telephonyManager: TelephonyManager) {
+        val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+            override fun onCallStateChanged(state: Int) {
+                handleTelephonyCallStateChanged(state)
+            }
+        }
+        telephonyManager.registerTelephonyCallback(mainExecutor, callback)
+        telephonyCallbackApi31 = callback
+    }
+
+    @Suppress("DEPRECATION")
+    private fun registerLegacyPhoneStateListener(telephonyManager: TelephonyManager) {
+        val listener = object : PhoneStateListener() {
+            @Deprecated("Deprecated in API 31")
+            override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                handleTelephonyCallStateChanged(state)
+            }
+        }
+        telephonyManager.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+        legacyPhoneStateListener = listener
+        handleTelephonyCallStateChanged(telephonyManager.callState)
+    }
+
+    private fun handleTelephonyCallStateChanged(callState: Int) {
+        val callActiveNow = isCallTelephonyState(callState)
+        if (callActiveNow != isTelephonyCallActive) {
+            isTelephonyCallActive = callActiveNow
+            evaluateFullScreenLock()
+        }
+    }
+
+    private fun unregisterPhoneCallMonitors() {
+        legacyCallPollJob?.cancel()
+        legacyCallPollJob = null
+
+        if (isAudioModeListenerRegistered && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audioModeChangedListenerApi31?.let { listener ->
+                try {
+                    audioManager?.removeOnModeChangedListener(listener)
+                } catch (_: Exception) {
+                    // Abaikan jika sudah dilepas.
+                }
+            }
+            audioModeChangedListenerApi31 = null
+            isAudioModeListenerRegistered = false
+        }
+
+        if (isTelephonyRegistered) {
+            val telephonyManager = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    telephonyCallbackApi31?.let { callback ->
+                        telephonyManager?.unregisterTelephonyCallback(callback)
+                    }
+                    telephonyCallbackApi31 = null
+                } else {
+                    @Suppress("DEPRECATION")
+                    legacyPhoneStateListener?.let { listener ->
+                        telephonyManager?.listen(listener, PhoneStateListener.LISTEN_NONE)
+                    }
+                    legacyPhoneStateListener = null
+                }
+            } catch (_: Exception) {
+                // Abaikan jika sudah dilepas.
+            }
+            isTelephonyRegistered = false
+        }
     }
 
     private fun registerBlockStateReceiver() {
@@ -347,36 +484,33 @@ class ShalatBlockAccessibilityService : AccessibilityService() {
             }
             isReceiverRegistered = false
         }
+        unregisterPhoneCallMonitors()
         blockEndWatcherJob?.cancel()
         emergencyPauseWatcherJob?.cancel()
-        if (::overlayManager.isInitialized) {
-            overlayManager.hide()
-        }
+        forceDismissOverlay()
         serviceScope.cancel()
     }
 
     companion object {
-        const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val WATCHER_BUFFER_MILLIS = 150L
+        private const val LEGACY_CALL_POLL_INTERVAL_MILLIS = 1_000L
 
         /**
-         * Aturan Whitelist (Default-Block):
-         * Semua aplikasi (termasuk Browser & Settings/Pengaturan HP) diblokir KECUALI:
-         * 1. Aplikasi ShalatGuard sendiri.
-         * 2. Aplikasi yang berada pada daftar whitelist pilihan pengguna.
-         * 3. Package sistem esensial (SystemUI, Home Launcher, Telepon/Dialer bawaan).
+         * Aturan tunggal Mode Kunci Total:
+         * Overlay penuh tampil HANYA saat berada dalam masa blokir waktu shalat yang aktif,
+         * tidak sedang dalam jeda Akses Darurat, dan tidak sedang ada panggilan telepon masuk/aktif.
          */
-        fun isPackageExemptFromBlocking(
-            packageName: String,
-            ownPackageName: String,
-            userWhitelist: Set<String>,
-            essentialSystemPackages: Set<String>,
-        ): Boolean {
-            if (packageName.isBlank()) return true
-            if (packageName == ownPackageName) return true
-            if (packageName in userWhitelist) return true
-            if (packageName in essentialSystemPackages) return true
-            return false
-        }
+        fun shouldLockOverlayBeVisible(
+            isWithinEnabledBlockWindow: Boolean,
+            isInEmergencyPause: Boolean,
+            isPhoneCallActive: Boolean,
+        ): Boolean = isWithinEnabledBlockWindow && !isInEmergencyPause && !isPhoneCallActive
+
+        fun isCallAudioMode(mode: Int): Boolean =
+            mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL
+
+        fun isCallTelephonyState(callState: Int): Boolean =
+            callState == TelephonyManager.CALL_STATE_RINGING ||
+                callState == TelephonyManager.CALL_STATE_OFFHOOK
     }
 }

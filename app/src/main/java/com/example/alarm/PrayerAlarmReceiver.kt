@@ -31,7 +31,12 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
                         val startMillis = intent.getLongExtra(EXTRA_BLOCK_START_MILLIS, 0L)
                         val endMillis = intent.getLongExtra(EXTRA_BLOCK_END_MILLIS, 0L)
 
-                        if (prayer != null && endMillis > startMillis && endMillis > System.currentTimeMillis()) {
+                        val settings = repository.getSettingsSnapshot()
+                        if (prayer != null &&
+                            settings.enabledPrayers.isEnabled(prayer) &&
+                            endMillis > startMillis &&
+                            endMillis > System.currentTimeMillis()
+                        ) {
                             repository.startActiveBlock(
                                 prayer = prayer,
                                 blockStartEpochMillis = startMillis,

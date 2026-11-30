@@ -41,8 +41,8 @@ class PrayerAlarmScheduler(
         }
 
     /**
-     * Menjadwalkan 2 alarm presisi (MULAI BLOKIR & SELESAI BLOKIR) untuk setiap waktu shalat
-     * menggunakan data koordinat, ihtiyat, dan durasi blokir dari [AppSettingsRepository].
+     * Menjadwalkan 2 alarm presisi (MULAI BLOKIR & SELESAI BLOKIR) HANYA untuk waktu shalat
+     * yang berstatus `isEnabled == true` di [AppSettingsRepository].
      *
      * Sekaligus menyinkronkan status blokir aktif saat ini dan memasang alarm pergantian hari
      * (00:01) agar jadwal hari berikutnya otomatis diperbarui setiap hari.
@@ -58,6 +58,7 @@ class PrayerAlarmScheduler(
             return AlarmScheduleResult.NoLocationSaved
         }
 
+        val enabledPrayers = settings.enabledPrayers
         val nowMillis = now.toInstant().toEpochMilli()
         val activeWindow = calculator.findActiveBlockWindow(
             now = now,
@@ -65,6 +66,7 @@ class PrayerAlarmScheduler(
             longitude = location.longitude,
             ihtiyat = settings.ihtiyatOffsets,
             durations = settings.blockDurations,
+            enabledPrayers = enabledPrayers,
         )
 
         if (activeWindow != null) {
@@ -78,6 +80,20 @@ class PrayerAlarmScheduler(
             settingsRepository.endActiveBlock()
         }
 
+        cancelPrayerAlarmsOnly()
+
+        val exactAllowed = canScheduleExactAlarms()
+        if (!enabledPrayers.hasAnyEnabled()) {
+            cancelEmergencyPauseEndAlarm()
+            scheduleNextDayRollover(now, exactAllowed)
+            return AlarmScheduleResult.Scheduled(
+                scheduledDate = now.toLocalDate(),
+                scheduledAlarmCount = 0,
+                activeWindow = null,
+                usedExactAlarms = exactAllowed,
+            )
+        }
+
         val todaySchedule = calculator.calculateDailySchedule(
             latitude = location.latitude,
             longitude = location.longitude,
@@ -87,8 +103,14 @@ class PrayerAlarmScheduler(
             durations = settings.blockDurations,
         )
 
-        val hasRemainingToday = todaySchedule.windows.any { it.blockEndEpochMillis > nowMillis }
-        val targetSchedule = if (hasRemainingToday) {
+        val enabledTodayWindows = todaySchedule.windows.filter {
+            enabledPrayers.isEnabled(it.prayer)
+        }
+        val hasRemainingEnabledToday = enabledTodayWindows.any {
+            it.blockEndEpochMillis > nowMillis
+        }
+
+        val targetSchedule = if (hasRemainingEnabledToday) {
             todaySchedule
         } else {
             calculator.calculateDailySchedule(
@@ -101,12 +123,12 @@ class PrayerAlarmScheduler(
             )
         }
 
-        cancelPrayerAlarmsOnly()
+        val targetEnabledWindows = targetSchedule.windows.filter {
+            enabledPrayers.isEnabled(it.prayer)
+        }
 
         var scheduledCount = 0
-        val exactAllowed = canScheduleExactAlarms()
-
-        for (window in targetSchedule.windows) {
+        for (window in targetEnabledWindows) {
             if (window.blockStartEpochMillis > nowMillis) {
                 val startIntent = buildPrayerAlarmPendingIntent(
                     action = PrayerAlarmReceiver.ACTION_BLOCK_START,
@@ -129,10 +151,10 @@ class PrayerAlarmScheduler(
         }
 
         // Jika masa blokir aktif berasal dari Isya kemarin yang melewati tengah malam,
-        // pastikan alarm SELESAI BLOKIR untuk jendela aktif tersebut tetap terpasang.
+        // pastikan alarm SELESAI BLOKIR tetap terpasang.
         if (activeWindow != null &&
             activeWindow.blockEndEpochMillis > nowMillis &&
-            targetSchedule.windows.none {
+            targetEnabledWindows.none {
                 it.prayer == activeWindow.prayer &&
                     it.blockEndEpochMillis == activeWindow.blockEndEpochMillis
             }
@@ -148,7 +170,6 @@ class PrayerAlarmScheduler(
 
         scheduleNextDayRollover(now, exactAllowed)
 
-        // Jika masih ada jeda darurat yang aktif, pastikan alarm akhir jeda tetap terjaga.
         val pauseUntil = settings.activeBlockState.emergencyPauseUntilEpochMillis
         if (activeWindow != null && pauseUntil > nowMillis) {
             scheduleEmergencyPauseEnd(pauseUntil)
@@ -162,10 +183,6 @@ class PrayerAlarmScheduler(
         )
     }
 
-    /**
-     * Menjadwalkan alarm presisi untuk mengunci kembali aplikasi tepat ketika
-     * jeda darurat 5 menit berakhir.
-     */
     fun scheduleEmergencyPauseEnd(pauseUntilEpochMillis: Long) {
         val pendingIntent = buildSimpleActionPendingIntent(
             action = PrayerAlarmReceiver.ACTION_EMERGENCY_PAUSE_END,

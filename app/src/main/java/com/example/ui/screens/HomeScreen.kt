@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,17 +42,23 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.repository.PrayerName
+import com.example.ui.components.UpdateDialog
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.HeroCountdownUi
 import com.example.ui.viewmodel.PrayerScheduleRowUi
@@ -67,7 +74,14 @@ fun HomeScreen(
     onOpenAccessibilitySettings: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRequestPhoneStatePermission: () -> Unit,
+    onTogglePrayerEnabled: (PrayerName, Boolean) -> Unit,
     onTestBlockOverlayClick: () -> Unit,
+    onStartUpdateDownload: () -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onOpenInstallPermissionForUpdate: () -> Unit,
+    onLaunchUpdateInstaller: () -> Unit,
+    onDismissUpdateDialog: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
@@ -113,6 +127,7 @@ fun HomeScreen(
                             onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                             onOpenExactAlarmSettings = onOpenExactAlarmSettings,
                             onRequestNotificationPermission = onRequestNotificationPermission,
+                            onRequestPhoneStatePermission = onRequestPhoneStatePermission,
                         )
                     }
 
@@ -123,6 +138,7 @@ fun HomeScreen(
                         PrayerScheduleCard(
                             prayerRows = uiState.prayerRows,
                             hasLocation = uiState.locationName != null,
+                            onTogglePrayerEnabled = onTogglePrayerEnabled,
                         )
                         TestOverlayActionButton(
                             onClick = onTestBlockOverlayClick,
@@ -153,6 +169,7 @@ fun HomeScreen(
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                     onOpenExactAlarmSettings = onOpenExactAlarmSettings,
                     onRequestNotificationPermission = onRequestNotificationPermission,
+                    onRequestPhoneStatePermission = onRequestPhoneStatePermission,
                 )
 
                 HeroCountdownCard(
@@ -164,6 +181,7 @@ fun HomeScreen(
                 PrayerScheduleCard(
                     prayerRows = uiState.prayerRows,
                     hasLocation = uiState.locationName != null,
+                    onTogglePrayerEnabled = onTogglePrayerEnabled,
                 )
 
                 TestOverlayActionButton(
@@ -173,6 +191,18 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(8.dp))
             }
         }
+    }
+
+    val activeUpdateState = uiState.updateDialogState
+    if (activeUpdateState != null) {
+        UpdateDialog(
+            updateState = activeUpdateState,
+            onStartDownload = onStartUpdateDownload,
+            onCancelDownload = onCancelUpdateDownload,
+            onOpenInstallPermission = onOpenInstallPermissionForUpdate,
+            onLaunchInstaller = onLaunchUpdateInstaller,
+            onDismiss = onDismissUpdateDialog,
+        )
     }
 }
 
@@ -262,6 +292,7 @@ private fun PermissionStatusSection(
     onOpenAccessibilitySettings: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRequestPhoneStatePermission: () -> Unit,
 ) {
     if (permissions.allGranted) {
         Surface(
@@ -373,6 +404,15 @@ private fun PermissionStatusSection(
                 buttonTestTag = "permission_action_location",
             )
 
+            PermissionChecklistRow(
+                icon = Icons.Outlined.PhoneInTalk,
+                title = stringResource(R.string.perm_phone_state_title),
+                subtitle = stringResource(R.string.perm_phone_state_desc),
+                granted = permissions.hasPhoneStatePermission,
+                onActivateClick = onRequestPhoneStatePermission,
+                buttonTestTag = "permission_action_phone_state",
+            )
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 PermissionChecklistRow(
                     icon = Icons.Outlined.Notifications,
@@ -469,6 +509,8 @@ private fun HeroCountdownCard(
             MaterialTheme.colorScheme.primary
         heroState.isInEmergencyPause ->
             MaterialTheme.colorScheme.secondary
+        !heroState.hasAnyEnabledPrayer ->
+            MaterialTheme.colorScheme.surfaceVariant
         else ->
             MaterialTheme.colorScheme.primaryContainer
     }
@@ -478,6 +520,8 @@ private fun HeroCountdownCard(
             MaterialTheme.colorScheme.onPrimary
         heroState.isInEmergencyPause ->
             MaterialTheme.colorScheme.onSecondary
+        !heroState.hasAnyEnabledPrayer ->
+            MaterialTheme.colorScheme.onSurfaceVariant
         else ->
             MaterialTheme.colorScheme.onPrimaryContainer
     }
@@ -567,6 +611,7 @@ private fun HeroCountdownCard(
 private fun PrayerScheduleCard(
     prayerRows: List<PrayerScheduleRowUi>,
     hasLocation: Boolean,
+    onTogglePrayerEnabled: (PrayerName, Boolean) -> Unit,
 ) {
     Card(
         modifier = Modifier
@@ -614,7 +659,12 @@ private fun PrayerScheduleCard(
                 )
             } else {
                 prayerRows.forEachIndexed { index, row ->
-                    PrayerScheduleRow(row = row)
+                    PrayerScheduleRow(
+                        row = row,
+                        onToggleEnabled = { enabled ->
+                            onTogglePrayerEnabled(row.prayer, enabled)
+                        },
+                    )
                     if (index < prayerRows.lastIndex) {
                         HorizontalDivider(
                             modifier = Modifier.padding(horizontal = 20.dp),
@@ -630,12 +680,15 @@ private fun PrayerScheduleCard(
 @Composable
 private fun PrayerScheduleRow(
     row: PrayerScheduleRowUi,
+    onToggleEnabled: (Boolean) -> Unit,
 ) {
     val highlightColor = when {
         row.isCurrentlyBlocking -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
         row.isNextUpcoming -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.7f)
         else -> MaterialTheme.colorScheme.surfaceContainer
     }
+    val contentAlpha = if (row.isEnabled) 1f else 0.48f
+    val switchDescription = stringResource(R.string.cd_toggle_prayer, row.prayer.displayName)
 
     Surface(
         color = highlightColor,
@@ -644,17 +697,19 @@ private fun PrayerScheduleRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .alpha(contentAlpha),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = row.prayer.displayName,
@@ -700,7 +755,7 @@ private fun PrayerScheduleRow(
 
             Text(
                 text = row.correctedTimeText,
-                style = MaterialTheme.typography.titleLarge.copy(
+                style = MaterialTheme.typography.titleMedium.copy(
                     fontFamily = JetBrainsMonoFontFamily,
                     fontFeatureSettings = "tnum",
                 ),
@@ -710,6 +765,15 @@ private fun PrayerScheduleRow(
                 } else {
                     MaterialTheme.colorScheme.onSurface
                 },
+                modifier = Modifier.alpha(contentAlpha),
+            )
+
+            Switch(
+                checked = row.isEnabled,
+                onCheckedChange = onToggleEnabled,
+                modifier = Modifier
+                    .semantics { contentDescription = switchDescription }
+                    .testTag("prayer_toggle_${row.prayer.name.lowercase()}"),
             )
         }
     }

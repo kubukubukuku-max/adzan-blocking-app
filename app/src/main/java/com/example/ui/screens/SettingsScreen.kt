@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,9 +17,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material3.Card
@@ -32,17 +30,17 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -56,16 +54,15 @@ import com.example.ui.viewmodel.ShalatGuardViewModel
 @Composable
 fun SettingsScreen(
     uiState: ShalatGuardUiState,
+    onTogglePrayerEnabled: (PrayerName, Boolean) -> Unit,
     onDurationChange: (PrayerName, Int) -> Unit,
     onApplyAllDurations: (Int) -> Unit,
     onIhtiyatChange: (PrayerName, Int) -> Unit,
     onResetScheduleDefaults: () -> Unit,
-    onOpenWhitelistPicker: () -> Unit,
-    onToggleWhitelistedPackage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var showWhitelistModal by rememberSaveable { mutableStateOf(false) }
     val scrollState = rememberScrollState()
+    val enabledCount = PrayerName.entries.count { uiState.enabledPrayers.isEnabled(it) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -85,7 +82,64 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onBackground,
             )
 
-            // Bagian 1 — Durasi Blokir (Menit)
+            // Bagian 1 — Pilihan Waktu Shalat Aktif
+            SettingsSectionCard(
+                title = stringResource(R.string.settings_active_prayers_title),
+                subtitle = stringResource(R.string.settings_active_prayers_subtitle, enabledCount),
+            ) {
+                PrayerName.entries.forEachIndexed { index, prayer ->
+                    val isEnabled = uiState.enabledPrayers.isEnabled(prayer)
+                    val toggleDescription = stringResource(R.string.cd_toggle_prayer, prayer.displayName)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .alpha(if (isEnabled) 1f else 0.55f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = prayer.displayName,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = if (isEnabled) {
+                                    stringResource(R.string.settings_prayer_enabled_status)
+                                } else {
+                                    stringResource(R.string.settings_prayer_disabled_status)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        Switch(
+                            checked = isEnabled,
+                            onCheckedChange = { checked ->
+                                onTogglePrayerEnabled(prayer, checked)
+                            },
+                            modifier = Modifier
+                                .semantics { contentDescription = toggleDescription }
+                                .testTag("settings_prayer_toggle_${prayer.name.lowercase()}"),
+                        )
+                    }
+                    if (index < PrayerName.entries.lastIndex) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        )
+                    }
+                }
+            }
+
+            // Bagian 2 — Durasi Blokir (Menit)
             SettingsSectionCard(
                 title = stringResource(R.string.settings_duration_title),
                 subtitle = stringResource(R.string.settings_duration_subtitle),
@@ -143,7 +197,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Bagian 2 — Koreksi Jadwal / Ihtiyat (Menit)
+            // Bagian 3 — Koreksi Jadwal / Ihtiyat (Menit)
             SettingsSectionCard(
                 title = stringResource(R.string.settings_ihtiyat_title),
                 subtitle = stringResource(R.string.settings_ihtiyat_subtitle),
@@ -190,15 +244,11 @@ fun SettingsScreen(
                 }
             }
 
-            // Bagian 3 — Daftar Whitelist (Aplikasi Diizinkan)
+            // Bagian 4 — Info Mode Kunci Total
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        onOpenWhitelistPicker()
-                        showWhitelistModal = true
-                    }
-                    .testTag("open_whitelist_picker_button"),
+                    .testTag("full_screen_lock_info_card"),
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -210,65 +260,42 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(46.dp),
+                        modifier = Modifier.size(44.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Apps,
+                            imageVector = Icons.Filled.Lock,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(11.dp),
+                            modifier = Modifier.padding(10.dp),
                         )
                     }
 
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = stringResource(R.string.settings_whitelist_title),
+                            text = stringResource(R.string.settings_total_lock_title),
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = if (uiState.whitelistedPackages.isEmpty()) {
-                                stringResource(R.string.settings_whitelist_empty_summary)
-                            } else {
-                                stringResource(
-                                    R.string.settings_whitelist_count_summary,
-                                    uiState.whitelistedPackages.size,
-                                )
-                            },
+                            text = stringResource(R.string.settings_total_lock_desc),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = stringResource(R.string.cd_open_whitelist),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
         }
-    }
-
-    if (showWhitelistModal) {
-        WhitelistPickerModal(
-            installedApps = uiState.installedApps,
-            whitelistedPackages = uiState.whitelistedPackages,
-            isLoading = uiState.isLoadingInstalledApps,
-            onTogglePackage = onToggleWhitelistedPackage,
-            onDismiss = { showWhitelistModal = false },
-        )
     }
 }
 

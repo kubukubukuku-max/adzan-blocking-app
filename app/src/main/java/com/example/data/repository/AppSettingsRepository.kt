@@ -42,6 +42,32 @@ data class SavedLocation(
     val updatedAtMillis: Long,
 )
 
+data class PrayerEnabledConfig(
+    val subuhEnabled: Boolean = DEFAULT_PRAYER_ENABLED,
+    val zuhurEnabled: Boolean = DEFAULT_PRAYER_ENABLED,
+    val asarEnabled: Boolean = DEFAULT_PRAYER_ENABLED,
+    val maghribEnabled: Boolean = DEFAULT_PRAYER_ENABLED,
+    val isyaEnabled: Boolean = DEFAULT_PRAYER_ENABLED,
+) {
+    fun isEnabled(prayer: PrayerName): Boolean = when (prayer) {
+        PrayerName.SUBUH -> subuhEnabled
+        PrayerName.ZUHUR -> zuhurEnabled
+        PrayerName.ASAR -> asarEnabled
+        PrayerName.MAGHRIB -> maghribEnabled
+        PrayerName.ISYA -> isyaEnabled
+    }
+
+    fun hasAnyEnabled(): Boolean =
+        subuhEnabled || zuhurEnabled || asarEnabled || maghribEnabled || isyaEnabled
+
+    fun enabledCount(): Int =
+        PrayerName.entries.count { isEnabled(it) }
+
+    companion object {
+        const val DEFAULT_PRAYER_ENABLED = true
+    }
+}
+
 data class PrayerDurationConfig(
     val subuhMinutes: Int = DEFAULT_BLOCK_DURATION_MINUTES,
     val zuhurMinutes: Int = DEFAULT_BLOCK_DURATION_MINUTES,
@@ -120,6 +146,7 @@ data class ActiveBlockState(
 
 data class AppSettings(
     val savedLocation: SavedLocation? = null,
+    val enabledPrayers: PrayerEnabledConfig = PrayerEnabledConfig(),
     val blockDurations: PrayerDurationConfig = PrayerDurationConfig(),
     val ihtiyatOffsets: PrayerIhtiyatConfig = PrayerIhtiyatConfig(),
     val whitelistedPackages: Set<String> = emptySet(),
@@ -136,6 +163,12 @@ class AppSettingsRepository(
         val LONGITUDE = doublePreferencesKey("location_longitude")
         val LOCATION_NAME = stringPreferencesKey("location_name")
         val LOCATION_UPDATED_AT = longPreferencesKey("location_updated_at")
+
+        val ENABLED_SUBUH = booleanPreferencesKey("prayer_enabled_subuh")
+        val ENABLED_ZUHUR = booleanPreferencesKey("prayer_enabled_zuhur")
+        val ENABLED_ASAR = booleanPreferencesKey("prayer_enabled_asar")
+        val ENABLED_MAGHRIB = booleanPreferencesKey("prayer_enabled_maghrib")
+        val ENABLED_ISYA = booleanPreferencesKey("prayer_enabled_isya")
 
         val DURATION_SUBUH = intPreferencesKey("block_duration_subuh_minutes")
         val DURATION_ZUHUR = intPreferencesKey("block_duration_zuhur_minutes")
@@ -173,6 +206,8 @@ class AppSettingsRepository(
 
     val savedLocationFlow: Flow<SavedLocation?> = settingsFlow.map { it.savedLocation }
 
+    val enabledPrayersFlow: Flow<PrayerEnabledConfig> = settingsFlow.map { it.enabledPrayers }
+
     val whitelistedPackagesFlow: Flow<Set<String>> = settingsFlow.map { it.whitelistedPackages }
 
     val activeBlockStateFlow: Flow<ActiveBlockState> = settingsFlow.map { it.activeBlockState }
@@ -204,6 +239,22 @@ class AppSettingsRepository(
             preferences.remove(Keys.LONGITUDE)
             preferences.remove(Keys.LOCATION_NAME)
             preferences.remove(Keys.LOCATION_UPDATED_AT)
+        }
+    }
+
+    suspend fun setPrayerEnabled(prayer: PrayerName, enabled: Boolean) {
+        dataStore.edit { preferences ->
+            preferences[enabledKeyFor(prayer)] = enabled
+        }
+    }
+
+    suspend fun setAllPrayersEnabled(config: PrayerEnabledConfig) {
+        dataStore.edit { preferences ->
+            preferences[Keys.ENABLED_SUBUH] = config.subuhEnabled
+            preferences[Keys.ENABLED_ZUHUR] = config.zuhurEnabled
+            preferences[Keys.ENABLED_ASAR] = config.asarEnabled
+            preferences[Keys.ENABLED_MAGHRIB] = config.maghribEnabled
+            preferences[Keys.ENABLED_ISYA] = config.isyaEnabled
         }
     }
 
@@ -279,11 +330,6 @@ class AppSettingsRepository(
         }
     }
 
-    /**
-     * Mengaktifkan status blokir untuk waktu shalat tertentu.
-     * Jika jendela waktu shalat yang sama sedang berjalan (misalnya saat sinkronisasi ulang),
-     * timestamp jeda darurat yang masih valid tetap dipertahankan.
-     */
     suspend fun startActiveBlock(
         prayer: PrayerName,
         blockStartEpochMillis: Long,
@@ -310,11 +356,6 @@ class AppSettingsRepository(
         }
     }
 
-    /**
-     * Menonaktifkan status blokir aktif saat masa blokir selesai.
-     * Jika [expectedPrayer] diberikan, hanya menutup blokir apabila shalat aktif cocok
-     * agar tidak menghapus jadwal shalat baru secara tidak sengaja.
-     */
     suspend fun endActiveBlock(expectedPrayer: PrayerName? = null) {
         dataStore.edit { preferences ->
             val currentPrayer = PrayerName.fromNameOrNull(preferences[Keys.ACTIVE_PRAYER_NAME])
@@ -329,10 +370,6 @@ class AppSettingsRepository(
         }
     }
 
-    /**
-     * Menyimpan jeda darurat selama [durationMillis] (default 5 menit) beserta alasan pengguna.
-     * Mengembalikan timestamp epoch berakhirnya jeda darurat.
-     */
     suspend fun activateEmergencyPause(
         reason: String,
         durationMillis: Long = ActiveBlockState.EMERGENCY_PAUSE_DURATION_MILLIS,
@@ -355,6 +392,12 @@ class AppSettingsRepository(
 
     suspend fun resetSchedulePreferencesToDefaults() {
         dataStore.edit { preferences ->
+            preferences[Keys.ENABLED_SUBUH] = PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED
+            preferences[Keys.ENABLED_ZUHUR] = PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED
+            preferences[Keys.ENABLED_ASAR] = PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED
+            preferences[Keys.ENABLED_MAGHRIB] = PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED
+            preferences[Keys.ENABLED_ISYA] = PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED
+
             preferences[Keys.DURATION_SUBUH] = PrayerDurationConfig.DEFAULT_BLOCK_DURATION_MINUTES
             preferences[Keys.DURATION_ZUHUR] = PrayerDurationConfig.DEFAULT_BLOCK_DURATION_MINUTES
             preferences[Keys.DURATION_ASAR] = PrayerDurationConfig.DEFAULT_BLOCK_DURATION_MINUTES
@@ -382,6 +425,19 @@ class AppSettingsRepository(
         } else {
             null
         }
+
+        val enabledPrayers = PrayerEnabledConfig(
+            subuhEnabled = preferences[Keys.ENABLED_SUBUH]
+                ?: PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED,
+            zuhurEnabled = preferences[Keys.ENABLED_ZUHUR]
+                ?: PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED,
+            asarEnabled = preferences[Keys.ENABLED_ASAR]
+                ?: PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED,
+            maghribEnabled = preferences[Keys.ENABLED_MAGHRIB]
+                ?: PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED,
+            isyaEnabled = preferences[Keys.ENABLED_ISYA]
+                ?: PrayerEnabledConfig.DEFAULT_PRAYER_ENABLED,
+        )
 
         val blockDurations = PrayerDurationConfig(
             subuhMinutes = clampDuration(
@@ -439,11 +495,20 @@ class AppSettingsRepository(
 
         return AppSettings(
             savedLocation = savedLocation,
+            enabledPrayers = enabledPrayers,
             blockDurations = blockDurations,
             ihtiyatOffsets = ihtiyatOffsets,
             whitelistedPackages = whitelistedPackages,
             activeBlockState = activeBlockState,
         )
+    }
+
+    private fun enabledKeyFor(prayer: PrayerName): Preferences.Key<Boolean> = when (prayer) {
+        PrayerName.SUBUH -> Keys.ENABLED_SUBUH
+        PrayerName.ZUHUR -> Keys.ENABLED_ZUHUR
+        PrayerName.ASAR -> Keys.ENABLED_ASAR
+        PrayerName.MAGHRIB -> Keys.ENABLED_MAGHRIB
+        PrayerName.ISYA -> Keys.ENABLED_ISYA
     }
 
     private fun durationKeyFor(prayer: PrayerName): Preferences.Key<Int> = when (prayer) {

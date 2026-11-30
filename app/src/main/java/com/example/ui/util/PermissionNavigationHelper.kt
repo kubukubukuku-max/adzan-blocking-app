@@ -46,6 +46,14 @@ object PermissionNavigationHelper {
         launchSettingsSafely(context, intent)
     }
 
+    fun openUnknownAppSourcesSettings(context: Context) {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}"),
+        )
+        launchSettingsSafely(context, intent)
+    }
+
     fun openAppDetailsSettings(context: Context) {
         val intent = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
