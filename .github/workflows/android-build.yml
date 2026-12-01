@@ -33,7 +33,7 @@ jobs:
         run: |
           VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -z "$VERSION_NAME" ]; then
-            VERSION_NAME="1.2.2"
+            VERSION_NAME="1.2.4"
           fi
           echo "Detected versionName: $VERSION_NAME"
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
@@ -59,28 +59,44 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           rm -f app/src/main/java/com/example/ui/screens/WhitelistPickerModal.kt
           rm -f app/src/main/java/com/example/service/ShalatBlockAccessibilityService.kt
           rm -f app/src/main/res/xml/accessibility_service_config.xml
           if [ -n "$KEYSTORE_FILE" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "Release signing secrets detected. Building signed release APK..."
-            echo "$KEYSTORE_FILE" | base64 --decode > release-keystore.jks
+            RELEASE_KEYSTORE_PATH="${GITHUB_WORKSPACE}/release-keystore.jks"
+            printf '%s' "$KEYSTORE_FILE" | tr -d '\r\n ' | base64 --decode > "$RELEASE_KEYSTORE_PATH"
+            keytool -list -keystore "$RELEASE_KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
+            export KEYSTORE_PATH="$RELEASE_KEYSTORE_PATH"
+            export STORE_PASSWORD="$KEYSTORE_PASSWORD"
             gradle :app:assembleRelease \
-              -Pandroid.injected.signing.store.file="${GITHUB_WORKSPACE}/release-keystore.jks" \
+              -Pandroid.injected.signing.store.file="$RELEASE_KEYSTORE_PATH" \
               -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
               -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
               --stacktrace
-            RELEASE_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-            cp "$RELEASE_APK" "ShalatGuard-v${VERSION_NAME}-release.apk"
-            echo "APK_PATH=ShalatGuard-v${VERSION_NAME}-release.apk" >> "$GITHUB_ENV"
+            RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)
+            if [ -z "$RELEASE_APK" ] || [ ! -f "$RELEASE_APK" ]; then
+              echo "ERROR: Signed release APK not found in app/build/outputs/apk/release/"
+              ls -la app/build/outputs/apk/release/ || true
+              exit 1
+            fi
+            APKSIGNER=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs "$RELEASE_APK"
+            fi
+            OUTPUT_APK="ShalatGuard-v${VERSION_NAME}-release.apk"
+            cp "$RELEASE_APK" "$OUTPUT_APK"
+            echo "APK_PATH=$OUTPUT_APK" >> "$GITHUB_ENV"
             echo "ARTIFACT_NAME=ShalatGuard-v${VERSION_NAME}-release-apk" >> "$GITHUB_ENV"
           else
             echo "Release signing secrets not fully configured. Falling back to debug APK..."
             gradle :app:assembleDebug --stacktrace
-            DEBUG_APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
-            cp "$DEBUG_APK" "ShalatGuard-v${VERSION_NAME}-debug.apk"
-            echo "APK_PATH=ShalatGuard-v${VERSION_NAME}-debug.apk" >> "$GITHUB_ENV"
+            DEBUG_APK=$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)
+            OUTPUT_APK="ShalatGuard-v${VERSION_NAME}-debug.apk"
+            cp "$DEBUG_APK" "$OUTPUT_APK"
+            echo "APK_PATH=$OUTPUT_APK" >> "$GITHUB_ENV"
             echo "ARTIFACT_NAME=ShalatGuard-v${VERSION_NAME}-debug-apk" >> "$GITHUB_ENV"
           fi
 
