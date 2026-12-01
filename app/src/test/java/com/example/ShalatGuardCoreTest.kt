@@ -414,18 +414,16 @@ class ShalatGuardCoreTest {
         assertTrue(flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS != 0)
         assertTrue(flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
 
-        // Dilarang keras memakai FLAG_NOT_FOCUSABLE atau FLAG_NOT_TOUCH_MODAL
+        // Dilarang keras memakai FLAG_NOT_TOUCHABLE, FLAG_NOT_FOCUSABLE, atau FLAG_NOT_TOUCH_MODAL
+        assertEquals(0, flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
         assertEquals(0, flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         assertEquals(0, flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
 
-        // Tombol/gesture Back dan tombol navigasi sistem wajib ditahan oleh overlay
+        // Hanya KeyEvent.KEYCODE_BACK yang ditahan; tombol lain & sentuhan tetap bekerja normal
         assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_BACK))
-        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_ESCAPE))
-        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_APP_SWITCH))
-        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_HOME))
-        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_MENU))
-        // Tombol huruf biasa tetap lolos agar input Akses Darurat bekerja normal
         assertFalse(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_A))
+        assertFalse(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_ENTER))
+        assertFalse(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_VOLUME_UP))
     }
 
     @Test

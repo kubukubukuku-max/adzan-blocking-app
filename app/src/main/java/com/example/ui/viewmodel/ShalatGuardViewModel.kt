@@ -157,6 +157,7 @@ class ShalatGuardViewModel(
     private val snackbarMessageFlow = MutableStateFlow<String?>(null)
 
     private var downloadUpdateJob: Job? = null
+    private var delayedPermissionRecheckJob: Job? = null
     private var cachedScheduleKey: ScheduleCacheKey? = null
     private var cachedSchedule: DailyPrayerSchedule? = null
 
@@ -218,11 +219,25 @@ class ShalatGuardViewModel(
 
     override fun onCleared() {
         downloadUpdateJob?.cancel()
+        delayedPermissionRecheckJob?.cancel()
         super.onCleared()
     }
 
     fun refreshPermissions() {
         permissionStatusFlow.value = readCurrentPermissionStatus()
+        scheduleDelayedPermissionRecheck()
+    }
+
+    private fun scheduleDelayedPermissionRecheck() {
+        delayedPermissionRecheckJob?.cancel()
+        delayedPermissionRecheckJob = viewModelScope.launch {
+            // Di beberapa tablet Android, Settings.canDrawOverlays membutuhkan ~300ms
+            // untuk tersinkronisasi setelah pengguna kembali dari layar Pengaturan.
+            delay(PERMISSION_RECHECK_DELAY_MILLIS)
+            permissionStatusFlow.value = readCurrentPermissionStatus()
+            delay(PERMISSION_SECONDARY_RECHECK_DELAY_MILLIS)
+            permissionStatusFlow.value = readCurrentPermissionStatus()
+        }
     }
 
     fun resyncScheduleOnResume() {
@@ -771,6 +786,8 @@ class ShalatGuardViewModel(
     companion object {
         const val MIN_UI_IHTIYAT_MINUTES = -15
         const val MAX_UI_IHTIYAT_MINUTES = 60
+        private const val PERMISSION_RECHECK_DELAY_MILLIS = 300L
+        private const val PERMISSION_SECONDARY_RECHECK_DELAY_MILLIS = 400L
         private const val TEST_OVERLAY_DURATION_MILLIS = 5 * 60 * 1000L
         private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 

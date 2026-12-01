@@ -251,6 +251,7 @@ fun ShalatGuardApp(
                             HomeScreen(
                                 uiState = uiState,
                                 onRefreshGpsClick = requestLocationOrRefresh,
+                                onRefreshPermissions = { viewModel.refreshPermissions() },
                                 onOpenOverlaySettings = {
                                     PermissionNavigationHelper.openOverlaySettings(context)
                                 },
@@ -270,6 +271,7 @@ fun ShalatGuardApp(
                         ShalatGuardTab.SETTINGS -> {
                             SettingsScreen(
                                 uiState = uiState,
+                                onRefreshPermissions = { viewModel.refreshPermissions() },
                                 onTogglePrayerEnabled = { prayer, enabled ->
                                     viewModel.setPrayerEnabled(prayer, enabled)
                                 },

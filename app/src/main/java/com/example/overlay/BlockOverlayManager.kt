@@ -8,6 +8,8 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
@@ -41,14 +43,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.example.data.repository.PrayerName
 import java.util.Locale
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 class BlockOverlayManager(
     context: Context,
@@ -56,10 +50,7 @@ class BlockOverlayManager(
     private val appContext: Context = context.applicationContext
     private val windowManager: WindowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-
-    private var overlayScope: CoroutineScope? = null
-    private var blockCountdownJob: Job? = null
-    private var emergencyCountdownJob: Job? = null
+    private val mainHandler: Handler = Handler(Looper.getMainLooper())
 
     private var rootView: FrameLayout? = null
     private var mainPanelContainer: LinearLayout? = null
@@ -73,12 +64,14 @@ class BlockOverlayManager(
     private var pasteWarningText: TextView? = null
     private var charCounterText: TextView? = null
     private var unlockEmergencyButton: Button? = null
+    private var activePalette: OverlayPalette = OverlayPalette.LIGHT
 
     private var activePrayer: PrayerName? = null
     private var blockEndEpochMillis: Long = 0L
     private var isTestPreviewMode: Boolean = false
     private var isEmergencyPanelVisible: Boolean = false
     private var emergencyCountdownRemainingSeconds: Int = EMERGENCY_COUNTDOWN_SECONDS
+    private var isEmergencyCountdownRunning: Boolean = false
     private var lastShownElapsedRealtime: Long = 0L
     private var isExpectedDetach: Boolean = false
     private var backInvokedCallbackApi33: Any? = null
@@ -88,19 +81,65 @@ class BlockOverlayManager(
     private var onTestDismissedCallback: (() -> Unit)? = null
     private var onUnexpectedDetachCallback: (() -> Unit)? = null
 
+    private val blockCountdownRunnable = object : Runnable {
+        override fun run() {
+            if (!isShowing || rootView == null) return
+            val remaining = blockEndEpochMillis - System.currentTimeMillis()
+            if (remaining <= 0L) {
+                countdownValueText?.text = "00:00"
+                val expiredCallback = onBlockExpiredCallback
+                hideOverlayOnMain(force = true)
+                expiredCallback?.invoke()
+                return
+            }
+            countdownValueText?.text = formatRemainingDuration(remaining)
+            mainHandler.postDelayed(this, COUNTDOWN_TICK_INTERVAL_MILLIS)
+        }
+    }
+
+    private val emergencyCountdownRunnable = object : Runnable {
+        override fun run() {
+            if (!isShowing || !isEmergencyPanelVisible || !isEmergencyCountdownRunning) return
+            val unlockButton = unlockEmergencyButton ?: return
+            val currentLength = reasonInput?.text?.toString()?.trim()?.length ?: 0
+            if (currentLength < MIN_EMERGENCY_REASON_LENGTH) {
+                isEmergencyCountdownRunning = false
+                emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
+                unlockButton.text = "Buka Akses (5 Menit)"
+                applyEmergencyButtonStyle(unlockButton, enabled = false, palette = activePalette)
+                return
+            }
+
+            emergencyCountdownRemainingSeconds--
+            if (emergencyCountdownRemainingSeconds > 0) {
+                unlockButton.text = "Tunggu ${emergencyCountdownRemainingSeconds} detik..."
+                mainHandler.postDelayed(this, COUNTDOWN_TICK_INTERVAL_MILLIS)
+            } else {
+                isEmergencyCountdownRunning = false
+                unlockButton.text = "Buka Akses (5 Menit)"
+                applyEmergencyButtonStyle(unlockButton, enabled = true, palette = activePalette)
+            }
+        }
+    }
+
     var isShowing: Boolean = false
         private set
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(appContext)
 
+    fun hasActiveOverlayView(): Boolean = isShowing && rootView != null
+
     fun isAttachedAndShowing(): Boolean = isShowing && rootView?.isAttachedToWindow == true
 
+    fun isRecentlyAdded(
+        nowElapsedRealtime: Long = SystemClock.elapsedRealtime(),
+    ): Boolean = isShowing && (nowElapsedRealtime - lastShownElapsedRealtime) < INITIAL_ATTACH_GRACE_MILLIS
+
     fun reapplyImmersiveAndFocus() {
-        val currentRoot = rootView ?: return
-        if (!isShowing || !currentRoot.isAttachedToWindow) return
-        applyImmersiveSystemBars(currentRoot)
-        if (!isEmergencyPanelVisible && !currentRoot.hasFocus()) {
-            currentRoot.requestFocus()
+        runOnMainThread {
+            val currentRoot = rootView ?: return@runOnMainThread
+            if (!isShowing || !currentRoot.isAttachedToWindow) return@runOnMainThread
+            applyImmersiveSystemBars(currentRoot)
         }
     }
 
@@ -126,7 +165,34 @@ class BlockOverlayManager(
         onTestDismissed: (() -> Unit)? = null,
         onUnexpectedDetach: (() -> Unit)? = null,
     ) {
+        runOnMainThread {
+            showOverlayOnMain(
+                prayer = prayer,
+                blockEndEpochMillis = blockEndEpochMillis,
+                onEmergencyGranted = onEmergencyGranted,
+                onBlockExpired = onBlockExpired,
+                isTestPreview = isTestPreview,
+                onTestDismissed = onTestDismissed,
+                onUnexpectedDetach = onUnexpectedDetach,
+            )
+        }
+    }
+
+    private fun showOverlayOnMain(
+        prayer: PrayerName,
+        blockEndEpochMillis: Long,
+        onEmergencyGranted: (reason: String) -> Unit,
+        onBlockExpired: () -> Unit,
+        isTestPreview: Boolean,
+        onTestDismissed: (() -> Unit)?,
+        onUnexpectedDetach: (() -> Unit)?,
+    ) {
         if (!canDrawOverlays()) return
+        if (blockEndEpochMillis <= System.currentTimeMillis()) {
+            hideOverlayOnMain(force = true)
+            onBlockExpired()
+            return
+        }
 
         this.activePrayer = prayer
         this.blockEndEpochMillis = blockEndEpochMillis
@@ -136,8 +202,9 @@ class BlockOverlayManager(
         this.onTestDismissedCallback = onTestDismissed
         this.onUnexpectedDetachCallback = onUnexpectedDetach
 
-        val existingRoot = rootView
-        if (isShowing && existingRoot != null && existingRoot.isAttachedToWindow) {
+        // Cegah duplikasi view: jika overlayView sudah ada di WindowManager,
+        // perbarui teks & hitung mundur secara in-place tanpa pernah melepas/menambah ulang view.
+        if (rootView != null) {
             badgeView?.text = if (isTestPreview) {
                 "MODE TES • KUNCI TOTAL"
             } else {
@@ -145,24 +212,18 @@ class BlockOverlayManager(
             }
             prayerTitleText?.text = "Waktu ${prayer.displayName}"
             reminderSubtitleText?.text = buildReminderMessage(prayer)
-            updateMainCountdownDisplay()
-            reapplyImmersiveAndFocus()
+            startBlockCountdown()
             return
         }
 
-        if (existingRoot != null) {
-            isExpectedDetach = true
-            removeViewSafely(existingRoot)
-            cleanupState()
-        }
-
         val isDark = isSystemInDarkMode()
+        val palette = if (isDark) OverlayPalette.DARK else OverlayPalette.LIGHT
+        activePalette = palette
         isExpectedDetach = false
         isEmergencyPanelVisible = false
+        isEmergencyCountdownRunning = false
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
-        overlayScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-        val palette = if (isDark) OverlayPalette.DARK else OverlayPalette.LIGHT
         val createdRoot = buildOverlayView(
             prayer = prayer,
             palette = palette,
@@ -175,8 +236,6 @@ class BlockOverlayManager(
             windowManager.addView(createdRoot, params)
             isShowing = true
             lastShownElapsedRealtime = SystemClock.elapsedRealtime()
-            applyImmersiveSystemBars(createdRoot)
-            createdRoot.requestFocus()
             startBlockCountdown()
         } catch (_: WindowManager.BadTokenException) {
             cleanupState()
@@ -216,6 +275,14 @@ class BlockOverlayManager(
      * 3. Ada panggilan telepon masuk/aktif (ditutup sementara lalu muncul kembali setelah telepon selesai).
      */
     fun hideOverlay(force: Boolean = true): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { hideOverlayOnMain(force = force) }
+            return isShowing || rootView != null
+        }
+        return hideOverlayOnMain(force = force)
+    }
+
+    private fun hideOverlayOnMain(force: Boolean): Boolean {
         if (!isShowing && rootView == null) {
             return false
         }
@@ -223,6 +290,8 @@ class BlockOverlayManager(
             return false
         }
 
+        mainHandler.removeCallbacks(blockCountdownRunnable)
+        mainHandler.removeCallbacks(emergencyCountdownRunnable)
         hideKeyboard()
         isExpectedDetach = true
         val viewToRemove = rootView
@@ -235,6 +304,14 @@ class BlockOverlayManager(
 
     fun hide() {
         hideOverlay(force = true)
+    }
+
+    private fun runOnMainThread(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
     }
 
     private fun removeViewSafely(view: View) {
@@ -252,12 +329,7 @@ class BlockOverlayManager(
     }
 
     private fun cleanupState() {
-        blockCountdownJob?.cancel()
-        blockCountdownJob = null
-        emergencyCountdownJob?.cancel()
-        emergencyCountdownJob = null
-        overlayScope?.cancel()
-        overlayScope = null
+        mainHandler.removeCallbacksAndMessages(null)
 
         rootView = null
         mainPanelContainer = null
@@ -271,6 +343,7 @@ class BlockOverlayManager(
         charCounterText = null
         unlockEmergencyButton = null
         isEmergencyPanelVisible = false
+        isEmergencyCountdownRunning = false
         isTestPreviewMode = false
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
         isShowing = false
@@ -337,7 +410,6 @@ class BlockOverlayManager(
                 super.onAttachedToWindow()
                 applyImmersiveSystemBars(this)
                 requestFocus()
-                requestFocusFromTouch()
                 registerBackInvokedBlockerIfSupported(this)
             }
 
@@ -346,6 +418,8 @@ class BlockOverlayManager(
                 super.onDetachedFromWindow()
                 if (!isExpectedDetach && isShowing) {
                     val detachCallback = onUnexpectedDetachCallback
+                    mainHandler.removeCallbacks(blockCountdownRunnable)
+                    mainHandler.removeCallbacks(emergencyCountdownRunnable)
                     isShowing = false
                     this@BlockOverlayManager.rootView = null
                     detachCallback?.invoke()
@@ -354,30 +428,17 @@ class BlockOverlayManager(
 
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
-                if (hasWindowFocus) {
+                if (hasWindowFocus && !isEmergencyPanelVisible) {
                     applyImmersiveSystemBars(this)
-                } else if (isShowing && !isExpectedDetach) {
-                    postDelayed({
-                        if (isShowing && !isExpectedDetach) {
-                            if (isAttachedToWindow) {
-                                applyImmersiveSystemBars(this)
-                                if (!isEmergencyPanelVisible) {
-                                    requestFocus()
-                                }
-                            } else {
-                                onUnexpectedDetachCallback?.invoke()
-                            }
-                        }
-                    }, FOCUS_RECOVERY_DELAY_MILLIS)
                 }
             }
 
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (shouldInterceptKeyCode(event.keyCode)) {
-                    if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    if (event.action == KeyEvent.ACTION_UP) {
                         handleBackNavigationBlocked()
                     }
-                    // Serap semua event tombol/gesture Back (DOWN maupun UP) agar overlay tidak pernah tertutup.
+                    // Hanya tahan KeyEvent.KEYCODE_BACK agar semua sentuhan & tombol lain bekerja normal.
                     return true
                 }
                 return super.dispatchKeyEvent(event)
@@ -389,7 +450,7 @@ class BlockOverlayManager(
             isClickable = true
             setOnKeyListener { _, keyCode, event ->
                 if (shouldInterceptKeyCode(keyCode)) {
-                    if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    if (event.action == KeyEvent.ACTION_UP) {
                         handleBackNavigationBlocked()
                     }
                     true
@@ -411,14 +472,18 @@ class BlockOverlayManager(
             setPadding(baseHorizontalPadding, baseTopPadding, baseHorizontalPadding, baseBottomPadding)
         }
 
+        var lastAppliedImeBottom = -1
         ViewCompat.setOnApplyWindowInsetsListener(container) { _, insets ->
             val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            centerHost.setPadding(
-                baseHorizontalPadding,
-                baseTopPadding,
-                baseHorizontalPadding,
-                baseBottomPadding + imeBottom,
-            )
+            if (imeBottom != lastAppliedImeBottom) {
+                lastAppliedImeBottom = imeBottom
+                centerHost.setPadding(
+                    baseHorizontalPadding,
+                    baseTopPadding,
+                    baseHorizontalPadding,
+                    baseBottomPadding + imeBottom,
+                )
+            }
             insets
         }
 
@@ -748,8 +813,8 @@ class BlockOverlayManager(
 
     private fun openEmergencyPanel(palette: OverlayPalette) {
         isEmergencyPanelVisible = true
-        emergencyCountdownJob?.cancel()
-        emergencyCountdownJob = null
+        isEmergencyCountdownRunning = false
+        mainHandler.removeCallbacks(emergencyCountdownRunnable)
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
 
         reasonInput?.setText("")
@@ -770,8 +835,8 @@ class BlockOverlayManager(
 
     private fun closeEmergencyPanel() {
         isEmergencyPanelVisible = false
-        emergencyCountdownJob?.cancel()
-        emergencyCountdownJob = null
+        isEmergencyCountdownRunning = false
+        mainHandler.removeCallbacks(emergencyCountdownRunnable)
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
         hideKeyboard()
 
@@ -786,10 +851,8 @@ class BlockOverlayManager(
     private fun handleBackNavigationBlocked() {
         if (isEmergencyPanelVisible) {
             closeEmergencyPanel()
-        } else {
-            // Pada Mode Kunci Total (termasuk simulasi), tombol/gesture Back tidak pernah menutup overlay.
-            reapplyImmersiveAndFocus()
         }
+        // Pada Mode Kunci Total (termasuk simulasi), tombol/gesture Back tidak pernah menutup overlay.
     }
 
     private fun registerBackInvokedBlockerIfSupported(targetView: View) {
@@ -829,8 +892,8 @@ class BlockOverlayManager(
 
         if (trimmedLength < MIN_EMERGENCY_REASON_LENGTH) {
             counterView.setTextColor(palette.textSecondary)
-            emergencyCountdownJob?.cancel()
-            emergencyCountdownJob = null
+            isEmergencyCountdownRunning = false
+            mainHandler.removeCallbacks(emergencyCountdownRunnable)
             emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
             unlockButton.text = "Buka Akses (5 Menit)"
             applyEmergencyButtonStyle(unlockButton, enabled = false, palette = palette)
@@ -845,56 +908,21 @@ class BlockOverlayManager(
             return
         }
 
-        if (emergencyCountdownJob?.isActive == true) {
+        if (isEmergencyCountdownRunning) {
             return
         }
 
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
+        isEmergencyCountdownRunning = true
         unlockButton.text = "Tunggu ${emergencyCountdownRemainingSeconds} detik..."
         applyEmergencyButtonStyle(unlockButton, enabled = false, palette = palette)
-
-        emergencyCountdownJob = overlayScope?.launch {
-            while (isActive && emergencyCountdownRemainingSeconds > 0) {
-                delay(1_000L)
-                val currentLength = reasonInput?.text?.toString()?.trim()?.length ?: 0
-                if (currentLength < MIN_EMERGENCY_REASON_LENGTH) {
-                    emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
-                    unlockButton.text = "Buka Akses (5 Menit)"
-                    applyEmergencyButtonStyle(unlockButton, enabled = false, palette = palette)
-                    return@launch
-                }
-                emergencyCountdownRemainingSeconds--
-                if (emergencyCountdownRemainingSeconds > 0) {
-                    unlockButton.text = "Tunggu ${emergencyCountdownRemainingSeconds} detik..."
-                } else {
-                    unlockButton.text = "Buka Akses (5 Menit)"
-                    applyEmergencyButtonStyle(unlockButton, enabled = true, palette = palette)
-                }
-            }
-        }
+        mainHandler.removeCallbacks(emergencyCountdownRunnable)
+        mainHandler.postDelayed(emergencyCountdownRunnable, COUNTDOWN_TICK_INTERVAL_MILLIS)
     }
 
     private fun startBlockCountdown() {
-        blockCountdownJob?.cancel()
-        blockCountdownJob = overlayScope?.launch {
-            while (isActive) {
-                val remaining = blockEndEpochMillis - System.currentTimeMillis()
-                if (remaining <= 0L) {
-                    countdownValueText?.text = "00:00"
-                    val expiredCallback = onBlockExpiredCallback
-                    hideOverlay(force = true)
-                    expiredCallback?.invoke()
-                    break
-                }
-                updateMainCountdownDisplay()
-                delay(1_000L)
-            }
-        }
-    }
-
-    private fun updateMainCountdownDisplay() {
-        val remaining = (blockEndEpochMillis - System.currentTimeMillis()).coerceAtLeast(0L)
-        countdownValueText?.text = formatRemainingDuration(remaining)
+        mainHandler.removeCallbacks(blockCountdownRunnable)
+        blockCountdownRunnable.run()
     }
 
     private fun buildReminderMessage(prayer: PrayerName): String =
@@ -1153,14 +1181,16 @@ class BlockOverlayManager(
         const val MIN_EMERGENCY_REASON_LENGTH = 40
         const val EMERGENCY_COUNTDOWN_SECONDS = 15
         const val HIDE_COOLDOWN_MILLIS = 1_000L
-        private const val FOCUS_RECOVERY_DELAY_MILLIS = 180L
+        private const val COUNTDOWN_TICK_INTERVAL_MILLIS = 1_000L
+        private const val INITIAL_ATTACH_GRACE_MILLIS = 1_500L
         private const val MAX_CONTENT_WIDTH_DP = 440
         private const val MAX_SINGLE_KEYSTROKE_BURST = 12
 
         /**
          * Flag ketat untuk Mode Kunci Total:
          * - Wajib: FLAG_LAYOUT_IN_SCREEN, FLAG_LAYOUT_NO_LIMITS, FLAG_KEEP_SCREEN_ON.
-         * - DILARANG: FLAG_NOT_FOCUSABLE dan FLAG_NOT_TOUCH_MODAL (agar sentuhan & tombol Back tertahan di overlay).
+         * - DILARANG: FLAG_NOT_TOUCHABLE, FLAG_NOT_FOCUSABLE, dan FLAG_NOT_TOUCH_MODAL
+         *   agar semua sentuhan (termasuk tombol Akses Darurat) bekerja normal dan tidak tembus ke layar belakang.
          */
         @Suppress("DEPRECATION")
         fun buildFullScreenLockFlags(): Int =
@@ -1170,12 +1200,9 @@ class BlockOverlayManager(
                 WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
                 WindowManager.LayoutParams.FLAG_FULLSCREEN
 
+        /** Hanya tahan KeyEvent.KEYCODE_BACK agar semua tombol & sentuhan lainnya tetap bekerja normal. */
         fun shouldInterceptKeyCode(keyCode: Int): Boolean =
-            keyCode == KeyEvent.KEYCODE_BACK ||
-                keyCode == KeyEvent.KEYCODE_ESCAPE ||
-                keyCode == KeyEvent.KEYCODE_APP_SWITCH ||
-                keyCode == KeyEvent.KEYCODE_MENU ||
-                keyCode == KeyEvent.KEYCODE_HOME
+            keyCode == KeyEvent.KEYCODE_BACK
 
         fun formatRemainingDuration(remainingMillis: Long): String {
             val totalSeconds = ((remainingMillis + 999L) / 1_000L).coerceAtLeast(0L)

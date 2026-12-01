@@ -185,12 +185,8 @@ class ShalatLockForegroundService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (::overlayManager.isInitialized) {
-            if (overlayManager.isAttachedAndShowing()) {
-                overlayManager.reapplyImmersiveAndFocus()
-            } else {
-                evaluateFullScreenLock(allowStopSelf = false)
-            }
+        if (::overlayManager.isInitialized && !overlayManager.hasActiveOverlayView()) {
+            evaluateFullScreenLock(allowStopSelf = false)
         }
     }
 
@@ -363,11 +359,11 @@ class ShalatLockForegroundService : Service() {
         overlayWatchdogJob = serviceScope.launch {
             while (isActive) {
                 delay(OVERLAY_WATCHDOG_INTERVAL_MILLIS)
-                if (!overlayManager.isAttachedAndShowing()) {
+                val detachedAfterGrace = !overlayManager.hasActiveOverlayView() ||
+                    (!overlayManager.isRecentlyAdded() && !overlayManager.isAttachedAndShowing())
+                if (detachedAfterGrace) {
                     // Overlay terlepas oleh sistem/OEM (mis. setelah geser Home/Recent Apps) -> pasang kembali.
                     evaluateFullScreenLock(allowStopSelf = false)
-                } else {
-                    overlayManager.reapplyImmersiveAndFocus()
                 }
             }
         }
@@ -761,8 +757,8 @@ class ShalatLockForegroundService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "shalatguard_lock_status"
         private const val NOTIFICATION_ID = 4101
         private const val WATCHER_BUFFER_MILLIS = 150L
-        private const val OVERLAY_WATCHDOG_INTERVAL_MILLIS = 1_000L
-        private const val UNEXPECTED_DETACH_REATTACH_DELAY_MILLIS = 120L
+        private const val OVERLAY_WATCHDOG_INTERVAL_MILLIS = 2_000L
+        private const val UNEXPECTED_DETACH_REATTACH_DELAY_MILLIS = 150L
         private const val DEFAULT_TEST_LOCK_DURATION_MILLIS = 5 * 60 * 1000L
         private const val LEGACY_CALL_POLL_INTERVAL_MILLIS = 1_000L
         private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
