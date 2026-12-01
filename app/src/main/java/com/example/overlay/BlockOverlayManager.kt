@@ -34,8 +34,11 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.core.view.ContentInfoCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.example.data.repository.PrayerName
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
@@ -77,23 +80,38 @@ class BlockOverlayManager(
     private var isEmergencyPanelVisible: Boolean = false
     private var emergencyCountdownRemainingSeconds: Int = EMERGENCY_COUNTDOWN_SECONDS
     private var lastShownElapsedRealtime: Long = 0L
+    private var isExpectedDetach: Boolean = false
+    private var backInvokedCallbackApi33: Any? = null
 
     private var onEmergencyGrantedCallback: ((String) -> Unit)? = null
     private var onBlockExpiredCallback: (() -> Unit)? = null
     private var onTestDismissedCallback: (() -> Unit)? = null
+    private var onUnexpectedDetachCallback: (() -> Unit)? = null
 
     var isShowing: Boolean = false
         private set
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(appContext)
 
+    fun isAttachedAndShowing(): Boolean = isShowing && rootView?.isAttachedToWindow == true
+
+    fun reapplyImmersiveAndFocus() {
+        val currentRoot = rootView ?: return
+        if (!isShowing || !currentRoot.isAttachedToWindow) return
+        applyImmersiveSystemBars(currentRoot)
+        if (!isEmergencyPanelVisible && !currentRoot.hasFocus()) {
+            currentRoot.requestFocus()
+        }
+    }
+
     fun isWithinHideCooldown(
         nowElapsedRealtime: Long = SystemClock.elapsedRealtime(),
     ): Boolean = isShowing && (nowElapsedRealtime - lastShownElapsedRealtime) < HIDE_COOLDOWN_MILLIS
 
     /**
-     * Menampilkan layar kunci total penuh (menutupi seluruh layar termasuk status bar & navigation bar)
-     * secara idempotent.
+     * Menampilkan layar kunci total penuh (menutupi seluruh layar termasuk status bar,
+     * navigation bar, dan taskbar tablet) secara idempotent di level System Overlay
+     * menggunakan [WindowManager] dari `applicationContext`.
      *
      * Jika [isShowing] sudah true dan view masih terpasang di window (`isAttachedToWindow`),
      * tidak pernah menghapus atau menambah ulang view ke [WindowManager] — cukup memperbarui
@@ -106,6 +124,7 @@ class BlockOverlayManager(
         onBlockExpired: () -> Unit,
         isTestPreview: Boolean = false,
         onTestDismissed: (() -> Unit)? = null,
+        onUnexpectedDetach: (() -> Unit)? = null,
     ) {
         if (!canDrawOverlays()) return
 
@@ -115,6 +134,7 @@ class BlockOverlayManager(
         this.onEmergencyGrantedCallback = onEmergencyGranted
         this.onBlockExpiredCallback = onBlockExpired
         this.onTestDismissedCallback = onTestDismissed
+        this.onUnexpectedDetachCallback = onUnexpectedDetach
 
         val existingRoot = rootView
         if (isShowing && existingRoot != null && existingRoot.isAttachedToWindow) {
@@ -126,16 +146,18 @@ class BlockOverlayManager(
             prayerTitleText?.text = "Waktu ${prayer.displayName}"
             reminderSubtitleText?.text = buildReminderMessage(prayer)
             updateMainCountdownDisplay()
-            applyImmersiveSystemBars(existingRoot)
+            reapplyImmersiveAndFocus()
             return
         }
 
         if (existingRoot != null) {
+            isExpectedDetach = true
             removeViewSafely(existingRoot)
             cleanupState()
         }
 
         val isDark = isSystemInDarkMode()
+        isExpectedDetach = false
         isEmergencyPanelVisible = false
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
         overlayScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -154,6 +176,7 @@ class BlockOverlayManager(
             isShowing = true
             lastShownElapsedRealtime = SystemClock.elapsedRealtime()
             applyImmersiveSystemBars(createdRoot)
+            createdRoot.requestFocus()
             startBlockCountdown()
         } catch (_: WindowManager.BadTokenException) {
             cleanupState()
@@ -201,6 +224,7 @@ class BlockOverlayManager(
         }
 
         hideKeyboard()
+        isExpectedDetach = true
         val viewToRemove = rootView
         if (viewToRemove != null) {
             removeViewSafely(viewToRemove)
@@ -250,30 +274,33 @@ class BlockOverlayManager(
         isTestPreviewMode = false
         emergencyCountdownRemainingSeconds = EMERGENCY_COUNTDOWN_SECONDS
         isShowing = false
+        isExpectedDetach = false
+        backInvokedCallbackApi33 = null
+        onUnexpectedDetachCallback = null
         lastShownElapsedRealtime = 0L
     }
 
-    @Suppress("DEPRECATION")
     private fun createFullScreenLockParams(): WindowManager.LayoutParams {
-        val flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-            WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
-            WindowManager.LayoutParams.FLAG_FULLSCREEN
-
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            flags,
+            buildFullScreenLockFlags(),
             PixelFormat.OPAQUE,
         ).apply {
-            gravity = Gravity.CENTER
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
-            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Menutup seluruh area layar fisik termasuk taskbar & navigation bar tablet.
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             } else {
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
     }
@@ -309,25 +336,48 @@ class BlockOverlayManager(
             override fun onAttachedToWindow() {
                 super.onAttachedToWindow()
                 applyImmersiveSystemBars(this)
+                requestFocus()
+                requestFocusFromTouch()
+                registerBackInvokedBlockerIfSupported(this)
+            }
+
+            override fun onDetachedFromWindow() {
+                unregisterBackInvokedBlockerIfSupported(this)
+                super.onDetachedFromWindow()
+                if (!isExpectedDetach && isShowing) {
+                    val detachCallback = onUnexpectedDetachCallback
+                    isShowing = false
+                    this@BlockOverlayManager.rootView = null
+                    detachCallback?.invoke()
+                }
             }
 
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
                 if (hasWindowFocus) {
                     applyImmersiveSystemBars(this)
+                } else if (isShowing && !isExpectedDetach) {
+                    postDelayed({
+                        if (isShowing && !isExpectedDetach) {
+                            if (isAttachedToWindow) {
+                                applyImmersiveSystemBars(this)
+                                if (!isEmergencyPanelVisible) {
+                                    requestFocus()
+                                }
+                            } else {
+                                onUnexpectedDetachCallback?.invoke()
+                            }
+                        }
+                    }, FOCUS_RECOVERY_DELAY_MILLIS)
                 }
             }
 
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                    if (isEmergencyPanelVisible) {
-                        closeEmergencyPanel()
-                    } else if (isTestPreviewMode) {
-                        val dismissedCallback = onTestDismissedCallback
-                        hideOverlay(force = true)
-                        dismissedCallback?.invoke()
+                if (shouldInterceptKeyCode(event.keyCode)) {
+                    if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                        handleBackNavigationBlocked()
                     }
-                    // Pada Mode Kunci Total asli, tombol Back tidak boleh menutup overlay.
+                    // Serap semua event tombol/gesture Back (DOWN maupun UP) agar overlay tidak pernah tertutup.
                     return true
                 }
                 return super.dispatchKeyEvent(event)
@@ -337,6 +387,16 @@ class BlockOverlayManager(
             isFocusable = true
             isFocusableInTouchMode = true
             isClickable = true
+            setOnKeyListener { _, keyCode, event ->
+                if (shouldInterceptKeyCode(keyCode)) {
+                    if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                        handleBackNavigationBlocked()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
         val scrollView = ScrollView(appContext).apply {
@@ -344,8 +404,22 @@ class BlockOverlayManager(
             overScrollMode = View.OVER_SCROLL_NEVER
         }
 
+        val baseHorizontalPadding = dp(24)
+        val baseTopPadding = dp(52)
+        val baseBottomPadding = dp(40)
         val centerHost = FrameLayout(appContext).apply {
-            setPadding(dp(24), dp(52), dp(24), dp(40))
+            setPadding(baseHorizontalPadding, baseTopPadding, baseHorizontalPadding, baseBottomPadding)
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(container) { _, insets ->
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            centerHost.setPadding(
+                baseHorizontalPadding,
+                baseTopPadding,
+                baseHorizontalPadding,
+                baseBottomPadding + imeBottom,
+            )
+            insets
         }
 
         val mainPanel = buildMainBlockerPanel(prayer, palette, isTestPreview)
@@ -511,13 +585,30 @@ class BlockOverlayManager(
             addView(emergencyLink, wrapContentParams(topMarginDp = 4))
 
             if (isTestPreview) {
+                val closeSimulationButton = TextView(appContext).apply {
+                    text = "Tutup Simulasi"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextColor(palette.textSecondary)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    gravity = Gravity.CENTER
+                    minHeight = dp(48)
+                    minWidth = dp(140)
+                    setPadding(dp(20), dp(12), dp(20), dp(12))
+                    setOnClickListener {
+                        val dismissedCallback = onTestDismissedCallback
+                        hideOverlay(force = true)
+                        dismissedCallback?.invoke()
+                    }
+                }
+                addView(closeSimulationButton, wrapContentParams(topMarginDp = 12))
+
                 val previewHint = TextView(appContext).apply {
-                    text = "Mode Tes • Tekan tombol Kembali (Back) atau selesaikan Akses Darurat untuk keluar"
+                    text = "Mode Tes • Gesture Back & Home ditahan. Gunakan Tutup Simulasi atau Akses Darurat untuk keluar."
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     setTextColor(palette.textMuted)
                     gravity = Gravity.CENTER
                 }
-                addView(previewHint, matchWidthParams(maxContentWidthPx, topMarginDp = 20))
+                addView(previewHint, matchWidthParams(maxContentWidthPx, topMarginDp = 8))
             }
         }
     }
@@ -686,7 +777,48 @@ class BlockOverlayManager(
 
         emergencyPanelContainer?.visibility = View.GONE
         mainPanelContainer?.visibility = View.VISIBLE
-        rootView?.let { applyImmersiveSystemBars(it) }
+        rootView?.let {
+            applyImmersiveSystemBars(it)
+            it.requestFocus()
+        }
+    }
+
+    private fun handleBackNavigationBlocked() {
+        if (isEmergencyPanelVisible) {
+            closeEmergencyPanel()
+        } else {
+            // Pada Mode Kunci Total (termasuk simulasi), tombol/gesture Back tidak pernah menutup overlay.
+            reapplyImmersiveAndFocus()
+        }
+    }
+
+    private fun registerBackInvokedBlockerIfSupported(targetView: View) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val dispatcher = targetView.findOnBackInvokedDispatcher() ?: return
+        val callback = OnBackInvokedCallback {
+            handleBackNavigationBlocked()
+        }
+        try {
+            dispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                callback,
+            )
+            backInvokedCallbackApi33 = callback
+        } catch (_: Exception) {
+            backInvokedCallbackApi33 = null
+        }
+    }
+
+    private fun unregisterBackInvokedBlockerIfSupported(targetView: View) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val callback = backInvokedCallbackApi33 as? OnBackInvokedCallback ?: return
+        try {
+            targetView.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(callback)
+        } catch (_: Exception) {
+            // Abaikan jika dispatcher sudah tidak aktif.
+        } finally {
+            backInvokedCallbackApi33 = null
+        }
     }
 
     private fun handleEmergencyReasonChanged(trimmedLength: Int, palette: OverlayPalette) {
@@ -1021,8 +1153,29 @@ class BlockOverlayManager(
         const val MIN_EMERGENCY_REASON_LENGTH = 40
         const val EMERGENCY_COUNTDOWN_SECONDS = 15
         const val HIDE_COOLDOWN_MILLIS = 1_000L
+        private const val FOCUS_RECOVERY_DELAY_MILLIS = 180L
         private const val MAX_CONTENT_WIDTH_DP = 440
         private const val MAX_SINGLE_KEYSTROKE_BURST = 12
+
+        /**
+         * Flag ketat untuk Mode Kunci Total:
+         * - Wajib: FLAG_LAYOUT_IN_SCREEN, FLAG_LAYOUT_NO_LIMITS, FLAG_KEEP_SCREEN_ON.
+         * - DILARANG: FLAG_NOT_FOCUSABLE dan FLAG_NOT_TOUCH_MODAL (agar sentuhan & tombol Back tertahan di overlay).
+         */
+        @Suppress("DEPRECATION")
+        fun buildFullScreenLockFlags(): Int =
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
+                WindowManager.LayoutParams.FLAG_FULLSCREEN
+
+        fun shouldInterceptKeyCode(keyCode: Int): Boolean =
+            keyCode == KeyEvent.KEYCODE_BACK ||
+                keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                keyCode == KeyEvent.KEYCODE_APP_SWITCH ||
+                keyCode == KeyEvent.KEYCODE_MENU ||
+                keyCode == KeyEvent.KEYCODE_HOME
 
         fun formatRemainingDuration(remainingMillis: Long): String {
             val totalSeconds = ((remainingMillis + 999L) / 1_000L).coerceAtLeast(0L)

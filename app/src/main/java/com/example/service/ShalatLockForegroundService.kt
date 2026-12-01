@@ -7,10 +7,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
@@ -67,8 +70,13 @@ class ShalatLockForegroundService : Service() {
     private var settingsObserverJob: Job? = null
     private var blockEndWatcherJob: Job? = null
     private var emergencyPauseWatcherJob: Job? = null
+    private var overlayWatchdogJob: Job? = null
     private var legacyCallPollJob: Job? = null
 
+    private var testLockPrayer: PrayerName? = null
+    private var testLockEndEpochMillis: Long = 0L
+
+    private var isScreenReceiverRegistered: Boolean = false
     private var isTelephonyRegistered: Boolean = false
     private var isAudioModeListenerRegistered: Boolean = false
     private var isTelephonyCallActive: Boolean = false
@@ -76,6 +84,18 @@ class ShalatLockForegroundService : Service() {
 
     private val isPhoneCallActive: Boolean
         get() = isTelephonyCallActive || isAudioCallActive
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT,
+                -> {
+                    evaluateFullScreenLock(allowStopSelf = false)
+                }
+            }
+        }
+    }
 
     private var telephonyCallbackApi31: TelephonyCallback? = null
 
@@ -90,10 +110,13 @@ class ShalatLockForegroundService : Service() {
         super.onCreate()
         settingsRepository = AppSettingsRepository(applicationContext)
         alarmScheduler = PrayerAlarmScheduler(applicationContext, settingsRepository, prayerCalculator)
+        // WindowManager selalu diambil dari applicationContext di dalam ForegroundService,
+        // bukan dari Activity, agar overlay tetap menempel saat Home/Recent Apps digeser.
         overlayManager = BlockOverlayManager(applicationContext)
 
         ensureNotificationChannel()
         promoteToForeground(prayer = null, blockEndEpochMillis = 0L)
+        registerScreenStateReceiver()
         ensurePhoneCallMonitorsRegistered()
         observeSettingsChanges()
     }
@@ -101,8 +124,27 @@ class ShalatLockForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_LOCK -> {
+                clearTestLockState()
                 stopLockAndSelf()
                 return START_NOT_STICKY
+            }
+
+            ACTION_START_TEST_LOCK -> {
+                val prayer = PrayerName.fromNameOrNull(
+                    intent.getStringExtra(EXTRA_PRAYER_NAME)
+                ) ?: PrayerName.ZUHUR
+                val requestedEndMillis = intent.getLongExtra(EXTRA_BLOCK_END_MILLIS, 0L)
+                val endMillis = if (requestedEndMillis > System.currentTimeMillis()) {
+                    requestedEndMillis
+                } else {
+                    System.currentTimeMillis() + DEFAULT_TEST_LOCK_DURATION_MILLIS
+                }
+                testLockPrayer = prayer
+                testLockEndEpochMillis = endMillis
+                isTestLockRunning = true
+                promoteToForeground(prayer, endMillis)
+                evaluateFullScreenLock(allowStopSelf = false)
+                return START_STICKY
             }
 
             else -> {
@@ -119,6 +161,35 @@ class ShalatLockForegroundService : Service() {
                     evaluateFullScreenLock(allowStopSelf = true)
                 }
                 return START_STICKY
+            }
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Jangan pernah menutup overlay saat Activity utama di-minimize atau di-swipe dari Recent Apps.
+        val nowMillis = System.currentTimeMillis()
+        val effectiveRealBlock = resolveEffectiveBlockState(nowMillis)
+        val isRealLockActive = effectiveRealBlock != null &&
+            !effectiveRealBlock.isInEmergencyPauseAt(nowMillis)
+        val isTestLockActive = testLockPrayer != null && testLockEndEpochMillis > nowMillis
+
+        if (isRealLockActive || isTestLockActive) {
+            evaluateFullScreenLock(allowStopSelf = false)
+            if (isRealLockActive) {
+                // Pengaman tambahan apabila ROM OEM mencoba mematikan proses setelah swipe Recent Apps.
+                alarmScheduler.scheduleLockWatchdogRevive(delayMillis = 1_000L)
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::overlayManager.isInitialized) {
+            if (overlayManager.isAttachedAndShowing()) {
+                overlayManager.reapplyImmersiveAndFocus()
+            } else {
+                evaluateFullScreenLock(allowStopSelf = false)
             }
         }
     }
@@ -162,9 +233,33 @@ class ShalatLockForegroundService : Service() {
             }
         }
 
-        // Jika masa blokir sudah berakhir atau sedang jeda darurat 5 menit, hentikan foreground service
-        // (alarm ACTION_EMERGENCY_PAUSE_END akan membangunkan service kembali jika jeda darurat selesai).
+        // Jika masa blokir asli tidak aktif (atau sedang jeda darurat 5 menit),
+        // cek apakah pengguna sedang menjalankan Mode Tes Layar Kunci.
         if (!isWithinEnabledWindow || isInEmergencyPause) {
+            val activeTestPrayer = testLockPrayer
+            if (activeTestPrayer != null && testLockEndEpochMillis > nowMillis) {
+                promoteToForeground(activeTestPrayer, testLockEndEpochMillis)
+                updateLegacyCallWatcher(shouldWatch = true)
+                val shouldShowTest = shouldLockOverlayBeVisible(
+                    isWithinEnabledBlockWindow = true,
+                    isInEmergencyPause = false,
+                    isPhoneCallActive = isPhoneCallActive,
+                )
+                if (!shouldShowTest) {
+                    updateOverlayPersistenceWatchdog(shouldWatch = false)
+                    forceDismissOverlay()
+                    return
+                }
+                updateOverlayPersistenceWatchdog(shouldWatch = true)
+                showTestLockIdempotent(
+                    prayer = activeTestPrayer,
+                    endEpochMillis = testLockEndEpochMillis,
+                )
+                return
+            }
+
+            clearTestLockState()
+            updateOverlayPersistenceWatchdog(shouldWatch = false)
             updateLegacyCallWatcher(shouldWatch = false)
             forceDismissOverlay()
             if (allowStopSelf) {
@@ -173,7 +268,8 @@ class ShalatLockForegroundService : Service() {
             return
         }
 
-        val activePrayer = effectiveState?.activePrayer ?: return
+        val activePrayer = effectiveState.activePrayer ?: return
+        clearTestLockState()
         promoteToForeground(activePrayer, effectiveState.blockEndEpochMillis)
         updateLegacyCallWatcher(shouldWatch = true)
 
@@ -186,10 +282,12 @@ class ShalatLockForegroundService : Service() {
         if (!shouldShow) {
             // Sedang ada panggilan telepon masuk/aktif -> sembunyikan sementara, service tetap hidup
             // agar otomatis mengunci layar kembali begitu panggilan selesai.
+            updateOverlayPersistenceWatchdog(shouldWatch = false)
             forceDismissOverlay()
             return
         }
 
+        updateOverlayPersistenceWatchdog(shouldWatch = true)
         showFullScreenLockIdempotent(
             activePrayer = activePrayer,
             blockEndEpochMillis = effectiveState.blockEndEpochMillis,
@@ -214,17 +312,86 @@ class ShalatLockForegroundService : Service() {
             },
             isTestPreview = false,
             onTestDismissed = null,
+            onUnexpectedDetach = {
+                scheduleImmediateOverlayReattach()
+            },
         )
     }
 
+    private fun showTestLockIdempotent(
+        prayer: PrayerName,
+        endEpochMillis: Long,
+    ) {
+        overlayManager.showOverlay(
+            prayer = prayer,
+            blockEndEpochMillis = endEpochMillis,
+            onEmergencyGranted = {
+                clearTestLockState()
+                evaluateFullScreenLock(allowStopSelf = true)
+            },
+            onBlockExpired = {
+                clearTestLockState()
+                evaluateFullScreenLock(allowStopSelf = true)
+            },
+            isTestPreview = true,
+            onTestDismissed = {
+                clearTestLockState()
+                evaluateFullScreenLock(allowStopSelf = true)
+            },
+            onUnexpectedDetach = {
+                scheduleImmediateOverlayReattach()
+            },
+        )
+    }
+
+    private fun scheduleImmediateOverlayReattach() {
+        serviceScope.launch {
+            delay(UNEXPECTED_DETACH_REATTACH_DELAY_MILLIS)
+            evaluateFullScreenLock(allowStopSelf = false)
+        }
+    }
+
+    private fun updateOverlayPersistenceWatchdog(shouldWatch: Boolean) {
+        if (!shouldWatch) {
+            overlayWatchdogJob?.cancel()
+            overlayWatchdogJob = null
+            return
+        }
+        if (overlayWatchdogJob?.isActive == true) {
+            return
+        }
+        overlayWatchdogJob = serviceScope.launch {
+            while (isActive) {
+                delay(OVERLAY_WATCHDOG_INTERVAL_MILLIS)
+                if (!overlayManager.isAttachedAndShowing()) {
+                    // Overlay terlepas oleh sistem/OEM (mis. setelah geser Home/Recent Apps) -> pasang kembali.
+                    evaluateFullScreenLock(allowStopSelf = false)
+                } else {
+                    overlayManager.reapplyImmersiveAndFocus()
+                }
+            }
+        }
+    }
+
+    private fun clearTestLockState() {
+        testLockPrayer = null
+        testLockEndEpochMillis = 0L
+        isTestLockRunning = false
+    }
+
     private fun forceDismissOverlay() {
-        if (::overlayManager.isInitialized && overlayManager.isShowing) {
+        if (::overlayManager.isInitialized && (overlayManager.isShowing || overlayManager.isAttachedAndShowing())) {
             overlayManager.hideOverlay(force = true)
         }
     }
 
     private fun stopLockAndSelf() {
+        clearTestLockState()
+        updateOverlayPersistenceWatchdog(shouldWatch = false)
         updateLegacyCallWatcher(shouldWatch = false)
+        if (::alarmScheduler.isInitialized) {
+            alarmScheduler.cancelLockWatchdogRevive()
+        }
         forceDismissOverlay()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -537,8 +704,42 @@ class ShalatLockForegroundService : Service() {
         }
     }
 
+    private fun registerScreenStateReceiver() {
+        if (isScreenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            isScreenReceiverRegistered = true
+        } catch (_: Exception) {
+            isScreenReceiverRegistered = false
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!isScreenReceiverRegistered) return
+        try {
+            unregisterReceiver(screenStateReceiver)
+        } catch (_: IllegalArgumentException) {
+            // Receiver sudah dilepas.
+        } finally {
+            isScreenReceiverRegistered = false
+        }
+    }
+
     private fun teardownServiceResources() {
+        clearTestLockState()
+        unregisterScreenStateReceiver()
         unregisterPhoneCallMonitors()
+        overlayWatchdogJob?.cancel()
+        overlayWatchdogJob = null
         settingsObserverJob?.cancel()
         blockEndWatcherJob?.cancel()
         emergencyPauseWatcherJob?.cancel()
@@ -547,7 +748,12 @@ class ShalatLockForegroundService : Service() {
     }
 
     companion object {
+        @Volatile
+        var isTestLockRunning: Boolean = false
+            private set
+
         const val ACTION_START_OR_SYNC_LOCK = "com.example.action.START_OR_SYNC_LOCK"
+        const val ACTION_START_TEST_LOCK = "com.example.action.START_TEST_LOCK"
         const val ACTION_STOP_LOCK = "com.example.action.STOP_LOCK"
         const val EXTRA_PRAYER_NAME = "extra_lock_prayer_name"
         const val EXTRA_BLOCK_END_MILLIS = "extra_lock_block_end_millis"
@@ -555,8 +761,34 @@ class ShalatLockForegroundService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "shalatguard_lock_status"
         private const val NOTIFICATION_ID = 4101
         private const val WATCHER_BUFFER_MILLIS = 150L
+        private const val OVERLAY_WATCHDOG_INTERVAL_MILLIS = 1_000L
+        private const val UNEXPECTED_DETACH_REATTACH_DELAY_MILLIS = 120L
+        private const val DEFAULT_TEST_LOCK_DURATION_MILLIS = 5 * 60 * 1000L
         private const val LEGACY_CALL_POLL_INTERVAL_MILLIS = 1_000L
         private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+
+        fun startTestLock(
+            context: Context,
+            prayer: PrayerName,
+            durationMillis: Long = DEFAULT_TEST_LOCK_DURATION_MILLIS,
+        ) {
+            val appContext = context.applicationContext
+            val endMillis = System.currentTimeMillis() + durationMillis.coerceAtLeast(10_000L)
+            val intent = Intent(appContext, ShalatLockForegroundService::class.java).apply {
+                action = ACTION_START_TEST_LOCK
+                putExtra(EXTRA_PRAYER_NAME, prayer.name)
+                putExtra(EXTRA_BLOCK_END_MILLIS, endMillis)
+            }
+            try {
+                ContextCompat.startForegroundService(appContext, intent)
+            } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    // Sistem menolak startForegroundService.
+                }
+            }
+        }
 
         fun startOrSyncLock(
             context: Context,

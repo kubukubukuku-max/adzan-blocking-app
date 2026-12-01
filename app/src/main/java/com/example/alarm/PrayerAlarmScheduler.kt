@@ -204,9 +204,32 @@ class PrayerAlarmScheduler(
         pendingIntent.cancel()
     }
 
+    fun scheduleLockWatchdogRevive(delayMillis: Long = 1_000L) {
+        val triggerAtMillis = System.currentTimeMillis() + delayMillis.coerceAtLeast(500L)
+        val pendingIntent = buildSimpleActionPendingIntent(
+            action = PrayerAlarmReceiver.ACTION_ENSURE_LOCK_ALIVE,
+            requestCode = REQUEST_CODE_LOCK_WATCHDOG_REVIVE,
+        )
+        scheduleAlarmInternal(
+            triggerAtMillis = triggerAtMillis,
+            pendingIntent = pendingIntent,
+            exactAllowed = canScheduleExactAlarms(),
+        )
+    }
+
+    fun cancelLockWatchdogRevive() {
+        val pendingIntent = buildSimpleActionPendingIntent(
+            action = PrayerAlarmReceiver.ACTION_ENSURE_LOCK_ALIVE,
+            requestCode = REQUEST_CODE_LOCK_WATCHDOG_REVIVE,
+        )
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
+    }
+
     fun cancelAllAlarms() {
         cancelPrayerAlarmsOnly()
         cancelEmergencyPauseEndAlarm()
+        cancelLockWatchdogRevive()
 
         val rolloverIntent = buildSimpleActionPendingIntent(
             action = PrayerAlarmReceiver.ACTION_RESCHEDULE_DAILY,
@@ -335,5 +358,6 @@ class PrayerAlarmScheduler(
         private const val REQUEST_CODE_END_BASE = 2000
         private const val REQUEST_CODE_MIDNIGHT_RESCHEDULE = 3001
         private const val REQUEST_CODE_EMERGENCY_PAUSE_END = 3002
+        private const val REQUEST_CODE_LOCK_WATCHDOG_REVIVE = 3003
     }
 }

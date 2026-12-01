@@ -2,6 +2,8 @@ package com.example
 
 import android.media.AudioManager
 import android.telephony.TelephonyManager
+import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.batoulapps.adhan.Madhab
 import com.example.data.repository.AppSettingsRepository
@@ -402,6 +404,28 @@ class ShalatGuardCoreTest {
             "40 / 40 karakter terpenuhi",
             BlockOverlayManager.formatCharCounter(40),
         )
+    }
+
+    @Test
+    fun fullScreenOverlayFlagsAndKeyInterceptionEnforcePersistentLock() {
+        val flags = BlockOverlayManager.buildFullScreenLockFlags()
+
+        assertTrue(flags and WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN != 0)
+        assertTrue(flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS != 0)
+        assertTrue(flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
+
+        // Dilarang keras memakai FLAG_NOT_FOCUSABLE atau FLAG_NOT_TOUCH_MODAL
+        assertEquals(0, flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        assertEquals(0, flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+
+        // Tombol/gesture Back dan tombol navigasi sistem wajib ditahan oleh overlay
+        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_BACK))
+        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_ESCAPE))
+        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_APP_SWITCH))
+        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_HOME))
+        assertTrue(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_MENU))
+        // Tombol huruf biasa tetap lolos agar input Akses Darurat bekerja normal
+        assertFalse(BlockOverlayManager.shouldInterceptKeyCode(KeyEvent.KEYCODE_A))
     }
 
     @Test

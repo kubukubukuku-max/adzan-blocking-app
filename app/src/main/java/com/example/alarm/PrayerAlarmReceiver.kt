@@ -87,6 +87,10 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
                         scheduler.scheduleForSavedSettings()
                         syncLockServiceWithCurrentState(appContext, repository)
                     }
+
+                    ACTION_ENSURE_LOCK_ALIVE -> {
+                        syncLockServiceWithCurrentState(appContext, repository)
+                    }
                 }
             } finally {
                 pendingResult.finish()
@@ -99,6 +103,7 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
         const val ACTION_BLOCK_END = "com.example.action.PRAYER_BLOCK_END"
         const val ACTION_EMERGENCY_PAUSE_END = "com.example.action.EMERGENCY_PAUSE_END"
         const val ACTION_RESCHEDULE_DAILY = "com.example.action.RESCHEDULE_DAILY_PRAYERS"
+        const val ACTION_ENSURE_LOCK_ALIVE = "com.example.action.ENSURE_LOCK_ALIVE"
         const val ACTION_BLOCK_STATE_CHANGED = "com.example.action.BLOCK_STATE_CHANGED"
 
         const val EXTRA_PRAYER_NAME = "extra_prayer_name"
@@ -172,7 +177,9 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
             if (stored.isBlockingActive) {
                 repository.endActiveBlock()
             }
-            ShalatLockForegroundService.stopLockService(appContext)
+            if (!ShalatLockForegroundService.isTestLockRunning) {
+                ShalatLockForegroundService.stopLockService(appContext)
+            }
         }
     }
 }

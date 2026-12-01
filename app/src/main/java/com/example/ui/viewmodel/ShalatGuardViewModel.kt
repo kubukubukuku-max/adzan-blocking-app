@@ -23,7 +23,7 @@ import com.example.domain.calculator.PrayerBlockWindow
 import com.example.domain.calculator.PrayerTimeCalculator
 import com.example.location.LocationHelper
 import com.example.location.LocationResult
-import com.example.overlay.BlockOverlayManager
+import com.example.service.ShalatLockForegroundService
 import com.example.update.ApkDownloadResult
 import com.example.update.ApkDownloader
 import com.example.update.ReleaseUpdateInfo
@@ -146,7 +146,6 @@ class ShalatGuardViewModel(
     private val locationHelper = LocationHelper(appContext, settingsRepository)
     private val prayerCalculator = PrayerTimeCalculator()
     private val alarmScheduler = PrayerAlarmScheduler(appContext, settingsRepository, prayerCalculator)
-    private val testOverlayManager = BlockOverlayManager(appContext)
     private val updateChecker = UpdateChecker()
     private val apkDownloader = ApkDownloader(appContext)
 
@@ -219,7 +218,6 @@ class ShalatGuardViewModel(
 
     override fun onCleared() {
         downloadUpdateJob?.cancel()
-        testOverlayManager.hide()
         super.onCleared()
     }
 
@@ -476,30 +474,19 @@ class ShalatGuardViewModel(
 
     fun triggerTestBlockOverlay() {
         refreshPermissions()
-        if (!testOverlayManager.canDrawOverlays()) {
+        if (!Settings.canDrawOverlays(appContext)) {
             snackbarMessageFlow.value =
                 "Aktifkan izin Display Over Other Apps terlebih dahulu untuk menguji layar kunci."
             return
         }
 
         val previewPrayer = uiState.value.heroState.focusPrayer ?: PrayerName.ZUHUR
-        val previewEndMillis = System.currentTimeMillis() + TEST_OVERLAY_DURATION_MILLIS
-
-        testOverlayManager.showOverlay(
+        // Jalankan simulasi langsung di dalam ShalatLockForegroundService menggunakan applicationContext
+        // agar perilaku persisten di atas Home/Recent Apps 100% sama dengan Mode Kunci Total asli.
+        ShalatLockForegroundService.startTestLock(
+            context = appContext,
             prayer = previewPrayer,
-            blockEndEpochMillis = previewEndMillis,
-            onEmergencyGranted = { reason ->
-                testOverlayManager.hide()
-                snackbarMessageFlow.value =
-                    "Tes Akses Darurat berhasil (${reason.length} karakter terverifikasi)."
-            },
-            onBlockExpired = {
-                testOverlayManager.hide()
-            },
-            isTestPreview = true,
-            onTestDismissed = {
-                snackbarMessageFlow.value = "Simulasi layar kunci total ditutup."
-            },
+            durationMillis = TEST_OVERLAY_DURATION_MILLIS,
         )
     }
 
