@@ -3,6 +3,7 @@ package com.example.alarm
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import com.example.data.repository.AppSettingsRepository
 import com.example.data.repository.PrayerName
 import com.example.domain.calculator.PrayerTimeCalculator
@@ -18,6 +19,7 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         val appContext = context.applicationContext
+        val wakeLock = acquireBriefPartialWakeLock(appContext)
         val pendingResult = goAsync()
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -93,12 +95,45 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
                     }
                 }
             } finally {
+                releaseWakeLockSafely(wakeLock)
                 pendingResult.finish()
             }
         }
     }
 
+    private fun acquireBriefPartialWakeLock(appContext: Context): PowerManager.WakeLock? {
+        return try {
+            val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                ?: return null
+            powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                WAKE_LOCK_TAG,
+            ).apply {
+                setReferenceCounted(false)
+                acquire(ALARM_WAKE_LOCK_TIMEOUT_MILLIS)
+            }
+        } catch (_: SecurityException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun releaseWakeLockSafely(wakeLock: PowerManager.WakeLock?) {
+        if (wakeLock == null) return
+        try {
+            if (wakeLock.isHeld) {
+                wakeLock.release()
+            }
+        } catch (_: RuntimeException) {
+            // WakeLock sudah otomatis dilepas oleh timeout.
+        }
+    }
+
     companion object {
+        private const val WAKE_LOCK_TAG = "ShalatGuard:PrayerAlarmWakeLock"
+        private const val ALARM_WAKE_LOCK_TIMEOUT_MILLIS = 10_000L
+
         const val ACTION_BLOCK_START = "com.example.action.PRAYER_BLOCK_START"
         const val ACTION_BLOCK_END = "com.example.action.PRAYER_BLOCK_END"
         const val ACTION_EMERGENCY_PAUSE_END = "com.example.action.EMERGENCY_PAUSE_END"

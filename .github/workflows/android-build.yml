@@ -33,7 +33,7 @@ jobs:
         run: |
           VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -z "$VERSION_NAME" ]; then
-            VERSION_NAME="1.2.5"
+            VERSION_NAME="1.2.6"
           fi
           echo "Detected versionName: $VERSION_NAME"
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"

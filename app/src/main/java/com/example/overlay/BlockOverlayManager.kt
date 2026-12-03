@@ -143,6 +143,27 @@ class BlockOverlayManager(
         }
     }
 
+    /**
+     * Saat layar mati, hentikan sementara tick pembaruan UI tiap 1 detik demi hemat baterai
+     * sementara overlay tetap terpasang di WindowManager.
+     */
+    fun pauseCountdownUiForScreenOff() {
+        runOnMainThread {
+            mainHandler.removeCallbacks(blockCountdownRunnable)
+        }
+    }
+
+    /**
+     * Saat layar dinyalakan kembali, langsung hitung ulang sisa waktu real-time dari
+     * `blockEndEpochMillis - System.currentTimeMillis()` (atau langsung tutup jika sudah habis).
+     */
+    fun resumeCountdownUiForScreenOn() {
+        runOnMainThread {
+            if (!isShowing || rootView == null) return@runOnMainThread
+            startBlockCountdown()
+        }
+    }
+
     fun isWithinHideCooldown(
         nowElapsedRealtime: Long = SystemClock.elapsedRealtime(),
     ): Boolean = isShowing && (nowElapsedRealtime - lastShownElapsedRealtime) < HIDE_COOLDOWN_MILLIS
@@ -445,6 +466,7 @@ class BlockOverlayManager(
             }
         }.apply {
             setBackgroundColor(palette.background)
+            keepScreenOn = false
             isFocusable = true
             isFocusableInTouchMode = true
             isClickable = true
@@ -1187,8 +1209,10 @@ class BlockOverlayManager(
         private const val MAX_SINGLE_KEYSTROKE_BURST = 12
 
         /**
-         * Flag ketat untuk Mode Kunci Total:
-         * - Wajib: FLAG_LAYOUT_IN_SCREEN, FLAG_LAYOUT_NO_LIMITS, FLAG_KEEP_SCREEN_ON.
+         * Flag ketat untuk Mode Kunci Total (hemat baterai):
+         * - Wajib: FLAG_LAYOUT_IN_SCREEN, FLAG_LAYOUT_NO_LIMITS.
+         * - DILARANG: FLAG_KEEP_SCREEN_ON dan FLAG_TURN_SCREEN_ON agar layar bisa mati otomatis
+         *   mengikuti timeout perangkat atau tombol Power.
          * - DILARANG: FLAG_NOT_TOUCHABLE, FLAG_NOT_FOCUSABLE, dan FLAG_NOT_TOUCH_MODAL
          *   agar semua sentuhan (termasuk tombol Akses Darurat) bekerja normal dan tidak tembus ke layar belakang.
          */
@@ -1196,7 +1220,6 @@ class BlockOverlayManager(
         fun buildFullScreenLockFlags(): Int =
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
                 WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
                 WindowManager.LayoutParams.FLAG_FULLSCREEN
 

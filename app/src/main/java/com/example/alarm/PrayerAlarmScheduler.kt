@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import com.example.MainActivity
 import com.example.data.repository.AppSettingsRepository
 import com.example.data.repository.PrayerName
 import com.example.domain.calculator.PrayerBlockWindow
@@ -135,7 +136,7 @@ class PrayerAlarmScheduler(
                     requestCode = startRequestCodeFor(window.prayer),
                     window = window,
                 )
-                scheduleAlarmInternal(window.blockStartEpochMillis, startIntent, exactAllowed)
+                scheduleAlarmClockInternal(window.blockStartEpochMillis, startIntent, exactAllowed)
                 scheduledCount++
             }
 
@@ -145,13 +146,13 @@ class PrayerAlarmScheduler(
                     requestCode = endRequestCodeFor(window.prayer),
                     window = window,
                 )
-                scheduleAlarmInternal(window.blockEndEpochMillis, endIntent, exactAllowed)
+                scheduleAlarmClockInternal(window.blockEndEpochMillis, endIntent, exactAllowed)
                 scheduledCount++
             }
         }
 
         // Jika masa blokir aktif berasal dari Isya kemarin yang melewati tengah malam,
-        // pastikan alarm SELESAI BLOKIR tetap terpasang.
+        // pastikan alarm SELESAI BLOKIR tetap terpasang dan menembus Doze Mode.
         if (activeWindow != null &&
             activeWindow.blockEndEpochMillis > nowMillis &&
             targetEnabledWindows.none {
@@ -164,7 +165,7 @@ class PrayerAlarmScheduler(
                 requestCode = endRequestCodeFor(activeWindow.prayer),
                 window = activeWindow,
             )
-            scheduleAlarmInternal(activeWindow.blockEndEpochMillis, activeEndIntent, exactAllowed)
+            scheduleAlarmClockInternal(activeWindow.blockEndEpochMillis, activeEndIntent, exactAllowed)
             scheduledCount++
         }
 
@@ -188,7 +189,7 @@ class PrayerAlarmScheduler(
             action = PrayerAlarmReceiver.ACTION_EMERGENCY_PAUSE_END,
             requestCode = REQUEST_CODE_EMERGENCY_PAUSE_END,
         )
-        scheduleAlarmInternal(
+        scheduleAlarmClockInternal(
             triggerAtMillis = pauseUntilEpochMillis,
             pendingIntent = pendingIntent,
             exactAllowed = canScheduleExactAlarms(),
@@ -274,6 +275,34 @@ class PrayerAlarmScheduler(
         }
     }
 
+    /**
+     * Menggunakan [AlarmManager.setAlarmClock] untuk pemicu prioritas tertinggi yang dijamin
+     * menembus Doze Mode & penghemat baterai agresif di HP maupun tablet.
+     */
+    private fun scheduleAlarmClockInternal(
+        triggerAtMillis: Long,
+        pendingIntent: PendingIntent,
+        exactAllowed: Boolean,
+    ) {
+        if (exactAllowed) {
+            try {
+                val alarmClockInfo = AlarmManager.AlarmClockInfo(
+                    triggerAtMillis,
+                    buildShowAppPendingIntent(),
+                )
+                alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
+                return
+            } catch (_: SecurityException) {
+                // Fallback jika izin exact alarm dicabut saat runtime.
+            }
+        }
+        alarmManager.setAndAllowWhileIdle(
+            AlarmManager.RTC_WAKEUP,
+            triggerAtMillis,
+            pendingIntent,
+        )
+    }
+
     private fun scheduleAlarmInternal(
         triggerAtMillis: Long,
         pendingIntent: PendingIntent,
@@ -295,6 +324,18 @@ class PrayerAlarmScheduler(
             AlarmManager.RTC_WAKEUP,
             triggerAtMillis,
             pendingIntent,
+        )
+    }
+
+    private fun buildShowAppPendingIntent(): PendingIntent {
+        val launchIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            appContext,
+            REQUEST_CODE_ALARM_CLOCK_SHOW,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
 
@@ -359,5 +400,6 @@ class PrayerAlarmScheduler(
         private const val REQUEST_CODE_MIDNIGHT_RESCHEDULE = 3001
         private const val REQUEST_CODE_EMERGENCY_PAUSE_END = 3002
         private const val REQUEST_CODE_LOCK_WATCHDOG_REVIVE = 3003
+        private const val REQUEST_CODE_ALARM_CLOCK_SHOW = 3004
     }
 }

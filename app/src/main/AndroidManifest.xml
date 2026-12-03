@@ -8,9 +8,10 @@
     <!-- Menampilkan layar overlay pemblokiran di atas aplikasi lain -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
-    <!-- Memicu jadwal pemblokiran tepat 1 menit sebelum waktu azan -->
+    <!-- Memicu jadwal pemblokiran tepat 1 menit sebelum waktu azan (menembus Doze Mode) -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Menjadwalkan ulang alarm waktu shalat secara otomatis setelah perangkat restart -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />

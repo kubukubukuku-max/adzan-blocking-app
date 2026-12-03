@@ -407,12 +407,16 @@ class ShalatGuardCoreTest {
     }
 
     @Test
+    @Suppress("DEPRECATION")
     fun fullScreenOverlayFlagsAndKeyInterceptionEnforcePersistentLock() {
         val flags = BlockOverlayManager.buildFullScreenLockFlags()
 
         assertTrue(flags and WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN != 0)
         assertTrue(flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS != 0)
-        assertTrue(flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
+
+        // Hemat baterai: dilarang menahan layar tetap menyala atau menyalakan layar berulang
+        assertEquals(0, flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        assertEquals(0, flags and WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
 
         // Dilarang keras memakai FLAG_NOT_TOUCHABLE, FLAG_NOT_FOCUSABLE, atau FLAG_NOT_TOUCH_MODAL
         assertEquals(0, flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)

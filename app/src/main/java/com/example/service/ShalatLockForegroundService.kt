@@ -17,6 +17,7 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
@@ -76,6 +77,9 @@ class ShalatLockForegroundService : Service() {
     private var testLockPrayer: PrayerName? = null
     private var testLockEndEpochMillis: Long = 0L
 
+    private var startupWakeLock: PowerManager.WakeLock? = null
+
+    private var isScreenInteractive: Boolean = true
     private var isScreenReceiverRegistered: Boolean = false
     private var isTelephonyRegistered: Boolean = false
     private var isAudioModeListenerRegistered: Boolean = false
@@ -88,10 +92,24 @@ class ShalatLockForegroundService : Service() {
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    // Biarkan ForegroundService aktif & overlay tetap terpasang saat layar mati,
+                    // cukup hentikan sementara tick UI & watchdog demi hemat baterai.
+                    isScreenInteractive = false
+                    updateOverlayPersistenceWatchdog(shouldWatch = false)
+                    if (::overlayManager.isInitialized) {
+                        overlayManager.pauseCountdownUiForScreenOff()
+                    }
+                }
+
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT,
                 -> {
-                    evaluateFullScreenLock(allowStopSelf = false)
+                    isScreenInteractive = true
+                    evaluateFullScreenLock(allowStopSelf = true)
+                    if (::overlayManager.isInitialized && overlayManager.hasActiveOverlayView()) {
+                        overlayManager.resumeCountdownUiForScreenOn()
+                    }
                 }
             }
         }
@@ -113,6 +131,7 @@ class ShalatLockForegroundService : Service() {
         // WindowManager selalu diambil dari applicationContext di dalam ForegroundService,
         // bukan dari Activity, agar overlay tetap menempel saat Home/Recent Apps digeser.
         overlayManager = BlockOverlayManager(applicationContext)
+        isScreenInteractive = readCurrentScreenInteractiveState()
 
         ensureNotificationChannel()
         promoteToForeground(prayer = null, blockEndEpochMillis = 0L)
@@ -148,6 +167,8 @@ class ShalatLockForegroundService : Service() {
             }
 
             else -> {
+                // Pegang partial WakeLock singkat agar CPU tidak tidur sebelum overlay sempat dipasang.
+                acquireStartupPartialWakeLock()
                 val extraPrayer = PrayerName.fromNameOrNull(
                     intent?.getStringExtra(EXTRA_PRAYER_NAME)
                 )
@@ -155,10 +176,14 @@ class ShalatLockForegroundService : Service() {
                 promoteToForeground(extraPrayer, extraEndMillis)
 
                 serviceScope.launch {
-                    latestSettings = settingsRepository.getSettingsSnapshot()
-                    ensurePhoneCallMonitorsRegistered()
-                    scheduleStateWatchers(latestSettings.activeBlockState)
-                    evaluateFullScreenLock(allowStopSelf = true)
+                    try {
+                        latestSettings = settingsRepository.getSettingsSnapshot()
+                        ensurePhoneCallMonitorsRegistered()
+                        scheduleStateWatchers(latestSettings.activeBlockState)
+                        evaluateFullScreenLock(allowStopSelf = true)
+                    } finally {
+                        releaseStartupPartialWakeLock()
+                    }
                 }
                 return START_STICKY
             }
@@ -246,11 +271,14 @@ class ShalatLockForegroundService : Service() {
                     forceDismissOverlay()
                     return
                 }
-                updateOverlayPersistenceWatchdog(shouldWatch = true)
+                updateOverlayPersistenceWatchdog(shouldWatch = isScreenInteractive)
                 showTestLockIdempotent(
                     prayer = activeTestPrayer,
                     endEpochMillis = testLockEndEpochMillis,
                 )
+                if (!isScreenInteractive) {
+                    overlayManager.pauseCountdownUiForScreenOff()
+                }
                 return
             }
 
@@ -283,11 +311,14 @@ class ShalatLockForegroundService : Service() {
             return
         }
 
-        updateOverlayPersistenceWatchdog(shouldWatch = true)
+        updateOverlayPersistenceWatchdog(shouldWatch = isScreenInteractive)
         showFullScreenLockIdempotent(
             activePrayer = activePrayer,
             blockEndEpochMillis = effectiveState.blockEndEpochMillis,
         )
+        if (!isScreenInteractive) {
+            overlayManager.pauseCountdownUiForScreenOff()
+        }
     }
 
     private fun showFullScreenLockIdempotent(
@@ -703,6 +734,7 @@ class ShalatLockForegroundService : Service() {
     private fun registerScreenStateReceiver() {
         if (isScreenReceiverRegistered) return
         val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }
@@ -730,8 +762,40 @@ class ShalatLockForegroundService : Service() {
         }
     }
 
+    private fun readCurrentScreenInteractiveState(): Boolean {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return powerManager.isInteractive
+    }
+
+    private fun acquireStartupPartialWakeLock() {
+        try {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val existing = startupWakeLock ?: powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                STARTUP_WAKE_LOCK_TAG,
+            ).apply {
+                setReferenceCounted(false)
+                startupWakeLock = this
+            }
+            existing.acquire(STARTUP_WAKE_LOCK_TIMEOUT_MILLIS)
+        } catch (_: RuntimeException) {
+            // Abaikan jika izin tidak tersedia.
+        }
+    }
+
+    private fun releaseStartupPartialWakeLock() {
+        try {
+            if (startupWakeLock?.isHeld == true) {
+                startupWakeLock?.release()
+            }
+        } catch (_: RuntimeException) {
+            // WakeLock sudah otomatis dilepas oleh timeout.
+        }
+    }
+
     private fun teardownServiceResources() {
         clearTestLockState()
+        releaseStartupPartialWakeLock()
         unregisterScreenStateReceiver()
         unregisterPhoneCallMonitors()
         overlayWatchdogJob?.cancel()
@@ -754,6 +818,8 @@ class ShalatLockForegroundService : Service() {
         const val EXTRA_PRAYER_NAME = "extra_lock_prayer_name"
         const val EXTRA_BLOCK_END_MILLIS = "extra_lock_block_end_millis"
 
+        private const val STARTUP_WAKE_LOCK_TAG = "ShalatGuard:ServiceStartupWakeLock"
+        private const val STARTUP_WAKE_LOCK_TIMEOUT_MILLIS = 5_000L
         private const val NOTIFICATION_CHANNEL_ID = "shalatguard_lock_status"
         private const val NOTIFICATION_ID = 4101
         private const val WATCHER_BUFFER_MILLIS = 150L
